@@ -5,3 +5,38 @@ a: # comment\n  b: 1	{"a":{"b":1}}
 # first\na: 1\n# second\nb: 2	{"a":1,"b":2}
 - a # comment\n- b	["a","b"]
 a: 1\n# middle\nb: 2	{"a":1,"b":2}
+# jsonic's own comments, // and /* */, which a composition with jsonic reads: white space to the flow scan, so a flow collection after one is still one, however many lines the comment runs over
+l0: /* a\nb */ [x, x, x]	{"l0":["x","x","x"]}
+l0: /* a b */ [x, x, x]	{"l0":["x","x","x"]}
+l0: /* a\nb */ {a: 1, b: 2}	{"l0":{"a":1,"b":2}}
+l0: /* a\nb */ [[x], {a: [1]}]	{"l0":[["x"],{"a":[1]}]}
+components: /*\n|\n*/\n  a: [x, y]\n  b: {a: 1, b: 2}	{"components":{"a":["x","y"],"b":{"a":1,"b":2}}}
+/*\n[\n*/\na: [1, 2]	{"a":[1,2]}
+/* a\nb */ [x, y]	["x","y"]
+l0: /* a\nb */ /* c\nd */ [x, y]	{"l0":["x","y"]}
+/* a */ /* b */ [x]	["x"]
+k: /*c*/[x, y]	{"k":["x","y"]}
+l0: /* a\nb */ &a [x]\nl1: *a	{"l0":["x"],"l1":["x"]}
+l0: /* c */&a [x, y]\nl1: *a	{"l0":["x","y"],"l1":["x","y"]}
+l0: /* a\nb */&a [x, true]	{"l0":["x",true]}
+l0: /* c */!!seq [x, y]	{"l0":["x","y"]}
+l0: /* c */&a !!seq [x, y]\nl1: *a	{"l0":["x","y"],"l1":["x","y"]}
+- /* c */&a [x]\n- /* d */!!map {y: 1}	[["x"],{"y":1}]
+k: /**/&x {a: [{/*{*/}], d: 1}	{"k":{"a":[{}],"d":1}}
+l0: /* a\nb */\n  - x\n  - y	{"l0":["x","y"]}
+l0: /* a\nb */\n  [x, y]	{"l0":["x","y"]}
+a:\n  /* c\n  d */ [x, y]	{"a":["x","y"]}
+l0: /* a\r\nb */ [x, x, x]\r\n	{"l0":["x","x","x"]}
+- /* c */ [x, y]\n- /* d\ne */ {a: 1}	[["x","y"],{"a":1}]
+/*a*/ - /*b*/ [x]	[["x"]]
+after: [a, b]\nl1: /* a\nb */ [x, y]\nl2: [p, q]	{"after":["a","b"],"l1":["x","y"],"l2":["p","q"]}
+[x, /* ] */ y]	["x","y"]
+{a: /* } */ 1}	{"a":1}
+l0: {a: 1, /* a\nb */ b: [2, 3]}	{"l0":{"a":1,"b":[2,3]}}
+a: [x, // ]\n  y]\nb: [1]	{"a":["x","y"],"b":[1]}
+a: /* " */ [x]\nb: [y]	{"a":["x"],"b":["y"]}
+a: /* ' */ [x]\nb: [y]	{"a":["x"],"b":["y"]}
+a: /* [ */ b\nc: [1]	{"a":"b","c":[1]}
+a: [1, 2] /* ] */\nb: [3]	{"a":[1,2],"b":[3]}
+a: x /* c */\nb: [1]	{"a":"x /* c */","b":[1]}
+a: // c [\nb: [1, 2]	{"a":null,"b":[1,2]}
