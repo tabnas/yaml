@@ -1310,8 +1310,10 @@ line's depth cannot be read. Indent the line with spaces.`,
           (p - 3 < 0 || absCode(p - 3) === 10 || absCode(p - 3) === 13)) return true
       return startsYamlNode(p)
     }
+    // The word a node property is: it starts after white space, which the
+    // last comment is, with no blank between the two (`/* c */&a [x]`).
     let w = p
-    while (w > 0 && !isYamlSpaceCode(absCode(w - 1))) w--
+    while (w > 0 && w !== _cmLastTo && !isYamlSpaceCode(absCode(w - 1))) w--
     c = absCode(w)
     if (c === 38 || c === 33) return startsYamlNode(w) // `&` / `!`
     return false

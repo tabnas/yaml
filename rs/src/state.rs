@@ -584,8 +584,10 @@ fn starts_node(src: Src<'_>, index: usize, last: (f64, bool)) -> bool {
         }
         return starts_node(src, p, last);
     }
+    // The word a node property is: it starts after white space, which the
+    // last comment is, with no blank between the two (`/* c */&a [x]`).
     let mut w = p;
-    while w > 0 && !is_space(byte(w - 1)) {
+    while w > 0 && !ends_at(w) && !is_space(byte(w - 1)) {
         w -= 1;
     }
     if byte(w) == b'&' || byte(w) == b'!' {

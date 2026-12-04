@@ -641,24 +641,60 @@ Keep the naming rule when you change the render.
   comment-only `...` region is not a document (`a\n...\n...` is one
   document, not two). The `stream` rule's open-phase `#DE` alt consumes
   and rotates without accumulating.
-- **A comment the engine reads is white space to the plugin's scans.**
-  Composed with jsonic, the engine reads `//` and `/* ... */` as
-  comments, and the yaml matcher runs before the engine's comment
-  matcher. Where the matcher declines and a comment starts, it notes the
-  comment's whole span (`noteComment` in `ts/src/yaml.ts`, the same name
-  in `go/source.go`, `Kept::note_comment` in `rs/src/source.rs`), by the
-  comment definitions the engine reads with, in the engine's order. The
-  flow scan steps over a noted span, the test for a node's start reads
+- **A comment the engine reads is white space to three of the plugin's
+  scans, and to nothing else in it.** Composed with jsonic, the engine
+  reads `//` and `/* ... */` as comments, and the yaml matcher runs
+  before the engine's comment matcher. Where the matcher declines and a
+  comment starts, it notes the comment's whole span (`noteComment` in
+  `ts/src/yaml.ts`, the same name in `go/source.go`,
+  `Kept::note_comment` in `rs/src/source.rs`), by the comment
+  definitions the engine reads with, in the engine's order. The flow
+  scan steps over a noted span, the test for a node's start reads
   through one to what is before it, and the flow colon's question passes
-  it by. Before, the scans read such a comment as text: a `[` after a
-  `*/` was taken for the rest of a plain scalar, a `|` at a line's start
-  inside one for a block scalar that hid the lines below, and a `]` or a
-  quote inside one in a flow collection was counted. So `a: /* c */ [x,
-  y]` read as a list of the one string `x, y]`, and a comment over
-  several lines did the same to every flow collection below it. The
-  spans are a sorted list that is trimmed as the scans pass it, and they
-  are part of the state a cut made again restores. `comments.tsv` pins
-  the shapes in every runtime.
+  it by. A node property may stand at a comment's end with no blank
+  between the two (`/* c */&a [x]`), so that test takes the property's
+  word to start at the last comment's end as it does after a blank.
+  Before, the scans read such a comment as text: a `[` after a `*/` was
+  taken for the rest of a plain scalar, a `|` at a line's start inside
+  one for a block scalar that hid the lines below, and a `]` or a quote
+  inside one in a flow collection was counted. So `a: /* c */ [x, y]`
+  read as a list of the one string `x, y]`, and a comment over several
+  lines did the same to every flow collection below it. The spans are a
+  sorted list that is trimmed as the scans pass it, and they are part of
+  the state a cut made again restores. `comments.tsv` pins the shapes in
+  every runtime.
+
+  What is outside those scans reads a comment as it did, and each of
+  these was measured on generated texts, in every runtime unless it
+  names one:
+  - Block structure does not know a comment. One on a line of its own
+    between the lines of a block is refused (`a: 1`, `/* c */`, `b: 2`),
+    where a `#` comment there is passed over. One on the first line of a
+    document is read.
+  - What follows a comment that ends on a later line than it started is
+    placed by that line's indentation. `- /*`, then `*/v: x`, then `- y`
+    is refused, and is read with the second line indented.
+  - `- /*- */1`, then `- 2`, is the one string `1 - 2`.
+  - In TypeScript the engine chooses the matchers it tries by the
+    character at the cursor, before this matcher has moved the cursor
+    (`#cut` in the engine's `ts/src/lexer.ts`). Where the matcher steps
+    over a line break inside a flow collection, or over an anchor or a
+    tag, and then declines, the matchers asked are those of the
+    character it started at, and neither the comment matcher nor the
+    space matcher may be among them. So a comment at the start of a
+    line inside a flow collection is the text of a plain scalar: JSON
+    with a comment on a line of its own, `{`, then `// c`, then
+    `"a": 1`, then `}`, has the one key `// c "a"`. So is a comment
+    after a node property (`k: &a /* d */ [x]`), and with no comment at
+    all a flow collection two blanks after an anchor (`k: &a  [1, 2]`
+    is the string ` [1, 2]`). The Rust engine asks TypeScript's
+    question on purpose (`listed` in its `rs/src/lexer.rs`) and reads
+    each as TypeScript does. Go's engine tries every matcher and reads
+    each as written, and with the engine's table taken away TypeScript
+    does too. The engine's `DIVERGENCE.md` has the split, measured with
+    a test matcher, as "The matchers tried after a custom matcher steps
+    over a Latin-1 character", deferred for a ruling: these texts are
+    what it does to a document through this grammar.
 - A pile of one-off debug scripts (`check_*.js`, `test_*.js`,
   `*_failing.txt`, etc.) are `.gitignore`d; don't commit them.
 

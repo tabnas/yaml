@@ -310,8 +310,10 @@ func startsYamlNode(y *yamlSource, i int) bool {
 		}
 		return startsYamlNode(y, p)
 	}
+	// The word a node property is: it starts after white space, which the
+	// last comment is, with no blank between the two (`/* c */&a [x]`).
 	w := p
-	for w > 0 && !isYamlSpaceByte(y.b(w-1)) {
+	for w > 0 && w != y.cmLastTo && !isYamlSpaceByte(y.b(w-1)) {
 		w--
 	}
 	if y.b(w) == '&' || y.b(w) == '!' {
