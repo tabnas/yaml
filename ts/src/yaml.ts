@@ -263,6 +263,26 @@ const grammarText = `
 const FLOW_SCAN_CHARS = new Uint8Array(126)
 for (const c of '"\'\\#{}[]|>') FLOW_SCAN_CHARS[c.charCodeAt(0)] = 1
 
+// The comment markers the engine's comment matcher tries, in its order:
+// line comments, then block comments, each the longest start first and
+// then by name. Kept per configuration.
+type CommentMark = { name: string, line: boolean, start: string, end?: string }
+const COMMENT_MARKS: WeakMap<object, CommentMark[]> = new WeakMap()
+function commentMarks(cfg: Config): CommentMark[] {
+  let marks = COMMENT_MARKS.get(cfg)
+  if (undefined === marks) {
+    const defs = Object.values(cfg.comment.def || {})
+      .filter((d: any) => d && d.lex && 'string' === typeof d.start && '' !== d.start &&
+        (d.line || ('string' === typeof d.end && '' !== d.end))) as CommentMark[]
+    const order = (a: CommentMark, b: CommentMark) =>
+      b.start.length - a.start.length || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+    marks = defs.filter((d) => d.line).sort(order)
+      .concat(defs.filter((d) => !d.line).sort(order))
+    COMMENT_MARKS.set(cfg, marks)
+  }
+  return marks
+}
+
 // The tags whose value is the structure that follows: !!seq, !!map, and
 // the rest.
 const STRUCT_TAG = /^!!(seq|map|omap|set|pairs|binary|ordered|python\/[^\s]*)\b/
@@ -593,6 +613,24 @@ line's depth cannot be read. Indent the line with spaces.`,
   // Persistent quote state so multi-call scans handle quotes spanning slices.
   let _inSingleQuote = false
   let _inDoubleQuote = false
+  // The comments the engine's comment matcher reads (jsonic's `//` and
+  // `/* */` among them, which YAML does not have), each from `cmFrom[k]`
+  // to `cmTo[k]`, source positions, in source order: `noteComment` notes
+  // one where this matcher declines and a comment starts. The scans that
+  // read the source as the lexer does read each as white space. `_cmScan`
+  // is the next the flow scan has to pass, `cmSync` the next for
+  // `histSync`; a comment both have passed is dropped (`cmTrim`). Of the
+  // last comment the flow scan passed it keeps where it ends (`_cmLastTo`,
+  // -1 for none) and whether a node may start after it, as at its start
+  // (`_cmLastNode`): that is all `startsYamlNode` asks of a comment, since
+  // no other can end where its walk back over blanks stops.
+  let cmFrom: number[] = []
+  let cmTo: number[] = []
+  let cmCount = 0
+  let _cmScan = 0
+  let cmSync = 0
+  let _cmLastTo = -1
+  let _cmLastNode = false
 
   // ---- Reading the source ----
   //
@@ -660,7 +698,8 @@ line's depth cannot be read. Indent the line with spaces.`,
   let s_pending = 0
   let s_explicitCL = false
   let s_skipNumber = false
-  let s_flow = [0, 0, 0, 0, 0]
+  let s_flow = [0, 0, 0, 0, 0, 0, 0, 0]
+  let s_cm = [0, 0]
   let s_syncEnd = 0
   let s_histLen = 0
   let s_breaks = 0
@@ -770,6 +809,16 @@ line's depth cannot be read. Indent the line with spaces.`,
         continue
       }
       rowCR = false
+      // A comment the engine reads is white space to the flow colon; its
+      // line breaks above are counted as any others.
+      while (cmSync < cmCount && cmTo[cmSync] <= a) cmSync++
+      if (cmSync < cmCount && cmFrom[cmSync] <= a) {
+        jQuote = 0
+        jSkip = false
+        jComment = false
+        jPrev = 32
+        continue
+      }
       if (jComment) continue
       const blank = 32 === c || 9 === c
       if (jSkip) {
@@ -891,7 +940,21 @@ line's depth cannot be read. Indent the line with spaces.`,
     histSync(pos)
     updateFlowState(pos)
     histTrim()
+    cmTrim()
     if (windowed) snapshot()
+  }
+
+  // Drop the comments both scans have passed, once they are as many as
+  // those kept, so that a text of many comments keeps a few and each is
+  // moved a constant number of times.
+  function cmTrim(): void {
+    const dead = Math.min(_cmScan, cmSync)
+    if (dead < 64 || dead < cmCount - dead) return
+    cmFrom.copyWithin(0, dead, cmCount)
+    cmTo.copyWithin(0, dead, cmCount)
+    cmCount -= dead
+    _cmScan -= dead
+    cmSync -= dead
   }
 
   function snapshot(): void {
@@ -904,6 +967,11 @@ line's depth cannot be read. Indent the line with spaces.`,
     s_flow[2] = _flowScanUpTo
     s_flow[3] = _inSingleQuote ? 1 : 0
     s_flow[4] = _inDoubleQuote ? 1 : 0
+    s_flow[5] = _cmScan
+    s_flow[6] = _cmLastTo
+    s_flow[7] = _cmLastNode ? 1 : 0
+    s_cm[0] = cmCount
+    s_cm[1] = cmSync
     s_syncEnd = syncEnd
     s_histLen = histLen
     s_breaks = breaks.length
@@ -932,6 +1000,11 @@ line's depth cannot be read. Indent the line with spaces.`,
     _flowScanUpTo = s_flow[2]
     _inSingleQuote = 1 === s_flow[3]
     _inDoubleQuote = 1 === s_flow[4]
+    _cmScan = s_flow[5]
+    _cmLastTo = s_flow[6]
+    _cmLastNode = 1 === s_flow[7]
+    cmCount = s_cm[0]
+    cmSync = s_cm[1]
     syncEnd = s_syncEnd
     histLen = s_histLen
     breaks.length = s_breaks
@@ -958,6 +1031,11 @@ line's depth cannot be read. Indent the line with spaces.`,
     jPrev = -1
     rowsPassed = 0
     rowCR = false
+    cmCount = 0
+    _cmScan = 0
+    cmSync = 0
+    _cmLastTo = -1
+    _cmLastNode = false
     cutLex = null
     cutPos = -1
     cutTaken = -1
@@ -1013,10 +1091,25 @@ line's depth cannot be read. Indent the line with spaces.`,
     if (upTo < _flowScanUpTo) {
       _flowDepth = 0; _flowScanPos = 0
       _inSingleQuote = false; _inDoubleQuote = false
+      _cmScan = 0
+      _cmLastTo = -1
     }
     _flowScanUpTo = upTo
     let fi = _flowScanPos
+    // The next comment the engine reads, which the scan steps over whole.
+    let cmAt = _cmScan < cmCount ? cmFrom[_cmScan] : -1
     for (; fi < upTo; fi++) {
+      if (0 <= cmAt && cmAt <= fi) {
+        let inside = false
+        while (0 <= cmAt && cmAt <= fi) {
+          if (fi < cmTo[_cmScan]) { fi = cmTo[_cmScan] - 1; inside = true }
+          _cmLastNode = 0 === _flowDepth && startsYamlNode(cmFrom[_cmScan])
+          _cmLastTo = cmTo[_cmScan]
+          _cmScan++
+          cmAt = _cmScan < cmCount ? cmFrom[_cmScan] : -1
+        }
+        if (inside) continue
+      }
       // Fast path: only these ten characters matter in any state. The
       // window's text read at the call stays a prefix of the window's
       // after any read past its end.
@@ -1204,8 +1297,12 @@ line's depth cannot be read. Indent the line with spaces.`,
     let p = i - 1
     let c = p >= 0 ? absCode(p) : -1
     if (c === 10 || c === 13 || c < 0 || (0 === p && 0xFEFF === c)) return true
-    if (c !== 32 && c !== 9) return false
+    // A comment the engine reads is white space, a line break inside it
+    // included: a node may start after it where one may start at it. The
+    // only comment that can end here is the last the flow scan passed.
+    if (c !== 32 && c !== 9) return _cmLastTo === i && _cmLastNode
     while (c === 32 || c === 9) c = --p >= 0 ? absCode(p) : -1
+    if (_cmLastTo === p + 1) return _cmLastNode
     if (c === 10 || c === 13 || c < 0 || (0 === p && 0xFEFF === c)) return true
     if (c === 58) return true // `:`
     if (c === 45 || c === 63) { // `-` / `?`
@@ -1218,6 +1315,40 @@ line's depth cannot be read. Indent the line with spaces.`,
     c = absCode(w)
     if (c === 38 || c === 33) return startsYamlNode(w) // `&` / `!`
     return false
+  }
+
+  // Note the comment the engine's comment matcher reads at the cursor,
+  // where this matcher has declined the cut: the comment markers it has,
+  // line comments first and the longest start first, as it tries them. A
+  // line comment runs to the line's end, a block comment past its end
+  // marker; one with no end is the engine's error, and noted as nothing.
+  function noteComment(lex: Lex): void {
+    const cc = lex.cfg.comment
+    if (null == cc || !cc.lex) return
+    const at = viewBase + lex.pnt.sI
+    if (0 < cmCount && at < cmTo[cmCount - 1]) return
+    const marks = commentMarks(lex.cfg)
+    for (const mc of marks) {
+      if (!holdsAt(at, mc.start)) continue
+      let e = at + mc.start.length
+      if (mc.line) {
+        for (let c = absCode(e); c >= 0 && c !== 10 && c !== 13; c = absCode(++e));
+      } else {
+        const end = mc.end as string
+        const first = end.charCodeAt(0)
+        for (;;) {
+          const c = absCode(e)
+          if (c < 0) return
+          if (c === first && holdsAt(e, end)) break
+          e++
+        }
+        e += end.length
+      }
+      cmFrom[cmCount] = at
+      cmTo[cmCount] = e
+      cmCount++
+      return
+    }
   }
 
   // From source position `i` inside a block-context plain scalar, the
@@ -2096,6 +2227,7 @@ line's depth cannot be read. Indent the line with spaces.`,
                 return tkn
               }
               const tkn = yamlMatch(lex)
+              if (undefined === tkn) noteComment(lex)
               // What this call stepped over without a token of its own (an
               // anchor, a tag) is the window's to drop at the next cut, so
               // `hist` takes it now; and the cursor past the token is

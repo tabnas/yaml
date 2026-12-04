@@ -79,6 +79,9 @@ pub(crate) struct Lines {
     /// start: counted from the start for every token, one long line, as
     /// minified JSON is, took the square of its length.
     pub(crate) line_chars: usize,
+    /// The next comment the engine reads that the flow colon's question has
+    /// not passed, by its number in [`Comments`].
+    pub(crate) cm_sync: usize,
 }
 
 impl Lines {
@@ -91,8 +94,10 @@ impl Lines {
     }
 
     /// Note the byte `c` at `pos`, whose next byte is `next` (-1 for
-    /// none). Mirrors `histSync` in `src/yaml.ts`.
-    fn note(&mut self, pos: usize, c: i32, next: i32, keep_breaks: bool) {
+    /// none). A comment the engine reads, one of `comments`, is white
+    /// space to the flow colon; its line breaks are counted as any
+    /// others. Mirrors `histSync` in `src/yaml.ts`.
+    fn note(&mut self, pos: usize, c: i32, next: i32, keep_breaks: bool, comments: &Comments) {
         if c == i32::from(b'\n') || c == i32::from(b'\r') {
             if keep_breaks {
                 self.breaks.push(pos);
@@ -118,6 +123,19 @@ impl Lines {
         // Every byte of UTF-8 but a continuation byte begins a character.
         if c >= 0 && (c & 0xC0) != 0x80 {
             self.line_chars += 1;
+        }
+        while comments.get(self.cm_sync).is_some_and(|(_, to)| to <= pos) {
+            self.cm_sync += 1;
+        }
+        if comments
+            .get(self.cm_sync)
+            .is_some_and(|(from, _)| from <= pos)
+        {
+            self.quote = 0;
+            self.skip = false;
+            self.comment = false;
+            self.prev = i32::from(b' ');
+            return;
         }
         if self.comment {
             return;
@@ -162,6 +180,7 @@ pub(crate) struct Src<'a> {
     org: usize,
     touched: &'a Cell<bool>,
     lines: &'a Lines,
+    comments: &'a Comments,
 }
 
 impl<'a> Src<'a> {
@@ -170,6 +189,7 @@ impl<'a> Src<'a> {
         low: usize,
         touched: &'a Cell<bool>,
         lines: &'a Lines,
+        comments: &'a Comments,
     ) -> Self {
         Src {
             text,
@@ -177,7 +197,13 @@ impl<'a> Src<'a> {
             org: 0,
             touched,
             lines,
+            comments,
         }
+    }
+
+    /// The comments the engine reads, noted so far.
+    pub(crate) fn comments(self) -> &'a Comments {
+        self.comments
     }
 
     /// The source from index `index` on.
@@ -432,7 +458,7 @@ impl<'a> Src<'a> {
             ..self.lines.clone()
         };
         for at in self.lines.end..pos {
-            lines.note(at, self.byte(at), self.byte(at + 1), false);
+            lines.note(at, self.byte(at), self.byte(at + 1), false, self.comments);
         }
         lines.sig == i32::from(b'"') || lines.sig == i32::from(b'\'')
     }
@@ -440,7 +466,7 @@ impl<'a> Src<'a> {
 
 /// The bag's entries a cut changes, which a cut made again begins from as
 /// the first began.
-const CUT_STATE: [&str; 10] = [
+const CUT_STATE: [&str; 13] = [
     state::MOVED,
     state::INIT,
     state::PENDING_CL,
@@ -449,6 +475,9 @@ const CUT_STATE: [&str; 10] = [
     state::FLOW_UPTO,
     state::FLOW_SQ,
     state::FLOW_DQ,
+    state::FLOW_CM,
+    state::FLOW_CM_TO,
+    state::FLOW_CM_NODE,
     state::PENDING_TOKENS,
     state::PENDING_ANCHORS,
 ];
@@ -474,7 +503,60 @@ const ROWS: usize = 11;
 const CR: usize = 12;
 const LINE_CHARS: usize = 13;
 const SNAP: usize = 14;
-const BREAKS: usize = 15;
+const CM_SYNC: usize = 15;
+const BREAKS: usize = 16;
+
+/// The bag's slot that holds [`Comments`] between calls.
+const COMMENTS: &str = "yamlComments";
+
+/// The comments the engine's comment matcher reads (jsonic's `//` and
+/// `/* */` among them, which YAML does not have), in source order, each
+/// numbered from the parse's first: [`Kept::note_comment`] notes one where
+/// the matcher declines and a comment starts. The scans that read the
+/// source as the lexer does read each as white space. Those both scans
+/// have passed are dropped ([`Kept::trim_comments`]). The bag's slot is
+/// held as it is, `[low, from, to, from, to, ...]` with `low` the number
+/// of the first kept, so that a call takes it out and puts it back with
+/// no copy. Mirrors `cmFrom` and the rest in `src/yaml.ts`.
+pub(crate) struct Comments {
+    items: Arc<Vec<Value>>,
+}
+
+impl Comments {
+    fn number(value: &Value) -> usize {
+        match value {
+            Value::Number(n) => *n as usize,
+            _ => 0,
+        }
+    }
+
+    /// The number of the first comment kept.
+    pub(crate) fn low(&self) -> usize {
+        self.items.first().map_or(0, Comments::number)
+    }
+
+    /// The number one past the last comment noted.
+    pub(crate) fn end(&self) -> usize {
+        self.low() + self.items.len().saturating_sub(1) / 2
+    }
+
+    /// Comment `k`: where it starts and where it ends, or None when it is
+    /// not kept.
+    pub(crate) fn get(&self, k: usize) -> Option<(usize, usize)> {
+        let x = 1 + 2 * k.checked_sub(self.low())?;
+        let from = self.items.get(x)?;
+        Some((Comments::number(from), Comments::number(&self.items[x + 1])))
+    }
+
+    fn push(&mut self, from: usize, to: usize) {
+        let items = Arc::make_mut(&mut self.items);
+        if items.is_empty() {
+            items.push(Value::Number(0.0));
+        }
+        items.push(Value::Number(from as f64));
+        items.push(Value::Number(to as f64));
+    }
+}
 
 /// What the plugin keeps of the source from one call to the next, in the
 /// context's bag: the lines noted, and from a reader its copy of the
@@ -486,6 +568,7 @@ pub(crate) struct Kept {
     items: Arc<Vec<Value>>,
     windowed: bool,
     pub(crate) lines: Lines,
+    comments: Comments,
     /// From a reader: the source from position `low` to as far as the
     /// window has read.
     buf: String,
@@ -507,11 +590,22 @@ impl Kept {
             .u
             .get_mut(KEPT)
             .map(|slot| std::mem::replace(slot, Value::Undefined));
+        let comments = match context
+            .u
+            .get_mut(COMMENTS)
+            .map(|slot| std::mem::replace(slot, Value::Undefined))
+        {
+            Some(Value::Array(items)) => Comments { items },
+            _ => Comments {
+                items: Arc::new(Vec::new()),
+            },
+        };
         let Some(Value::Array(mut items)) = taken else {
             return Kept {
                 items: Arc::new(vec![Value::Undefined; BREAKS]),
                 windowed,
                 lines: Lines::new(),
+                comments,
                 buf: String::new(),
                 low: 0,
                 cut_pos: usize::MAX,
@@ -545,7 +639,9 @@ impl Kept {
                 rows: number(&fields[ROWS]),
                 cr: flag(&fields[CR]),
                 line_chars: number(&fields[LINE_CHARS]),
+                cm_sync: number(&fields[CM_SYNC]),
             },
+            comments,
             buf,
             low: number(&fields[LOW]),
             cut_pos: number(&fields[CUT_POS]),
@@ -572,6 +668,7 @@ impl Kept {
         fields[ROWS] = n(self.lines.rows);
         fields[CR] = Value::Bool(self.lines.cr);
         fields[LINE_CHARS] = n(self.lines.line_chars);
+        fields[CM_SYNC] = n(self.lines.cm_sync);
         fields.truncate(BREAKS);
         fields.extend(self.lines.breaks.iter().map(|&b| n(b)));
         let value = Value::Array(self.items);
@@ -579,6 +676,13 @@ impl Kept {
             Some(slot) => *slot = value,
             None => {
                 context.u.insert(KEPT.to_string(), value);
+            }
+        }
+        let comments = Value::Array(self.comments.items);
+        match context.u.get_mut(COMMENTS) {
+            Some(slot) => *slot = comments,
+            None => {
+                context.u.insert(COMMENTS.to_string(), comments);
             }
         }
     }
@@ -591,9 +695,9 @@ impl Kept {
     /// or from a reader this plugin's copy of the window.
     pub(crate) fn src<'a>(&'a self, whole: &'a str, touched: &'a Cell<bool>) -> Src<'a> {
         if self.windowed {
-            Src::new(&self.buf, self.low, touched, &self.lines)
+            Src::new(&self.buf, self.low, touched, &self.lines, &self.comments)
         } else {
-            Src::new(whole, 0, touched, &self.lines)
+            Src::new(whole, 0, touched, &self.lines, &self.comments)
         }
     }
 
@@ -643,7 +747,7 @@ impl Kept {
         };
         let mut lines = std::mem::take(&mut self.lines);
         for pos in from..to {
-            lines.note(pos, at(pos), at(pos + 1), true);
+            lines.note(pos, at(pos), at(pos + 1), true, &self.comments);
         }
         lines.end = to;
         self.lines = lines;
@@ -671,6 +775,87 @@ impl Kept {
         }
         self.buf.drain(..dead);
         self.low = keep;
+    }
+
+    /// Note the comment the engine's comment matcher reads at `at`, where
+    /// the matcher has declined the cut: the comment markers `options`
+    /// has, the longest start first and then by name, as it tries them. A
+    /// line comment runs to the line's end, a block comment past its end
+    /// marker; one with no end is the engine's error, and noted as nothing.
+    /// A comment read to the end of what has been read is noted when the
+    /// cut is made again over a wider window. Mirrors `noteComment` in
+    /// `src/yaml.ts`.
+    pub(crate) fn note_comment(&mut self, whole: &str, at: usize, options: &tabnas::Options) {
+        if !options.comment.lex {
+            return;
+        }
+        let last = self.comments.end();
+        if last > self.comments.low() && self.comments.get(last - 1).is_some_and(|(_, to)| at < to)
+        {
+            return;
+        }
+        let touched = Cell::new(false);
+        let found = {
+            let src = self.src(whole, &touched);
+            let mut marks: Vec<_> = options
+                .comment
+                .definitions
+                .iter()
+                .filter(|(_, mark)| {
+                    mark.lex
+                        && !mark.start.is_empty()
+                        && (mark.line || !mark.end.is_empty())
+                        && src.starts_with(at, &mark.start)
+                })
+                .collect();
+            marks.sort_by(|(name_a, a), (name_b, b)| {
+                b.start
+                    .len()
+                    .cmp(&a.start.len())
+                    .then_with(|| name_a.cmp(name_b))
+            });
+            marks.first().and_then(|(_, mark)| {
+                let mut e = at + mark.start.len();
+                if mark.line {
+                    while src.has(e) && !src.is(e, b'\n') && !src.is(e, b'\r') {
+                        e += 1;
+                    }
+                    return Some(e);
+                }
+                let first = mark.end.as_bytes()[0];
+                loop {
+                    if !src.has(e) {
+                        return None;
+                    }
+                    if src.is(e, first) && src.starts_with(e, &mark.end) {
+                        return Some(e + mark.end.len());
+                    }
+                    e += 1;
+                }
+            })
+        };
+        if let Some(to) = found {
+            if !touched.get() {
+                self.comments.push(at, to);
+            }
+        }
+    }
+
+    /// Drop the comments both scans have passed, the flow scan up to the
+    /// comment numbered `scan` (where it stood as the cut began), once they
+    /// are as many as those kept, so that a text of many comments keeps a
+    /// few and each is moved a constant number of times. Mirrors `cmTrim`
+    /// in `src/yaml.ts`.
+    pub(crate) fn trim_comments(&mut self, scan: usize) {
+        let low = self.comments.low();
+        let dead = scan.min(self.lines.cm_sync).saturating_sub(low);
+        let kept = self.comments.end() - low;
+        if dead < 64 || dead < kept - dead {
+            return;
+        }
+        let items = Arc::make_mut(&mut self.comments.items);
+        items.drain(1..1 + 2 * dead);
+        items[0] = Value::Number((low + dead) as f64);
     }
 
     /// Whether the cut at `pos`, after `taken` tokens, is the last cut

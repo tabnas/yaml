@@ -143,10 +143,36 @@ func (s *flowScanState) advance(y *yamlSource, target int) {
 		s.pos = 0
 		s.inDoubleQuote = false
 		s.inSingleQuote = false
+		y.cmScan = 0
+		y.cmLastTo = -1
 	}
 	s.upTo = target
 	fi := s.pos
+	// The next comment the engine reads, which the scan steps over whole.
+	cmAt := -1
+	if y.cmScan < len(y.cmFrom) {
+		cmAt = y.cmFrom[y.cmScan]
+	}
 	for ; fi < target; fi++ {
+		if cmAt >= 0 && cmAt <= fi {
+			inside := false
+			for cmAt >= 0 && cmAt <= fi {
+				if fi < y.cmTo[y.cmScan] {
+					fi = y.cmTo[y.cmScan] - 1
+					inside = true
+				}
+				y.cmLastNode = s.depth == 0 && startsYamlNode(y, y.cmFrom[y.cmScan])
+				y.cmLastTo = y.cmTo[y.cmScan]
+				y.cmScan++
+				cmAt = -1
+				if y.cmScan < len(y.cmFrom) {
+					cmAt = y.cmFrom[y.cmScan]
+				}
+			}
+			if inside {
+				continue
+			}
+		}
 		fc := y.b(fi)
 		// Fast path: only ten bytes matter in any state.
 		if !flowScanBytes[fc] {
@@ -254,9 +280,18 @@ func isYamlSpaceByte(c byte) bool {
 // (&anchor, !tag) that itself starts a node. Anything else is inside a
 // plain scalar. Mirrors startsYamlNode in src/yaml.ts.
 func startsYamlNode(y *yamlSource, i int) bool {
+	// A comment the engine reads is white space, a line break inside it
+	// included: a node may start after it where one may start at it. The
+	// only comment that can end here is the last the flow scan passed.
+	if y.cmLastTo == i {
+		return y.cmLastNode
+	}
 	p := i - 1
 	for p >= 0 && (y.b(p) == ' ' || y.b(p) == '\t') {
 		p--
+	}
+	if p != i-1 && y.cmLastTo == p+1 {
+		return y.cmLastNode
 	}
 	if p < 0 || y.b(p) == '\n' || y.b(p) == '\r' || (p == len(bomText)-1 && y.bomAtStart()) {
 		return true
@@ -1861,6 +1896,9 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 		}
 
 		tkn := yamlMatch(lex)
+		if tkn == nil {
+			ys.noteComment()
+		}
 		if tkn == nil && lex.Windowed() {
 			// The engine's matchers take the cursor next, and the text
 			// check runs after the number and comment matchers, which read

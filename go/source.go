@@ -71,6 +71,22 @@ type yamlSource struct {
 	// is one more than the breaks before it.
 	rows  int
 	rowCR bool
+	// The comments the engine's comment matcher reads (jsonic's `//` and
+	// `/* */` among them, which YAML does not have), each from cmFrom[k]
+	// to cmTo[k], source positions, in source order: noteComment notes one
+	// where the matcher declines and a comment starts. The scans that read
+	// the source as the lexer does read each as white space. cmScan is the
+	// next the flow scan has to pass, cmSync the next for sync; a comment
+	// both have passed is dropped (cmTrim). Of the last comment the flow
+	// scan passed it keeps where it ends (cmLastTo, -1 for none) and
+	// whether a node may start after it, as at its start (cmLastNode): that
+	// is all startsYamlNode asks of a comment, since no other can end where
+	// its walk back over blanks stops. Mirrors cmFrom and the rest in
+	// src/yaml.ts.
+	cmFrom, cmTo   []int
+	cmScan, cmSync int
+	cmLastTo       int
+	cmLastNode     bool
 	// The column place last worked out: the line's start, the position,
 	// and how many characters lie between them. A position further along
 	// the same line counts on from there, so a long line is not counted
@@ -113,6 +129,10 @@ type sourceSnap struct {
 	jSkip, jComment      bool
 	rows                 int
 	rowCR                bool
+	cmCount              int
+	cmScan, cmSync       int
+	cmLastTo             int
+	cmLastNode           bool
 }
 
 // histBreaks is how many line breaks hist keeps the text after. A
@@ -137,6 +157,9 @@ func (y *yamlSource) reset(lex *tabnas.Lex) {
 	y.jSig, y.jQuote, y.jPrev = -1, 0, -1
 	y.jSkip, y.jComment = false, false
 	y.rows, y.rowCR = 0, false
+	y.cmFrom, y.cmTo = y.cmFrom[:0], y.cmTo[:0]
+	y.cmScan, y.cmSync = 0, 0
+	y.cmLastTo, y.cmLastNode = -1, false
 	y.colLine, y.colPos, y.colRunes = -1, -1, 0
 	y.dry = false
 	y.cutPos, y.cutGiven = -1, -1
@@ -186,6 +209,7 @@ func (y *yamlSource) begin(lex *tabnas.Lex, flow *flowScanState) {
 	y.sync(pos)
 	flow.advance(y, pos)
 	y.trim()
+	y.cmTrim()
 	if y.windowed {
 		y.save()
 	}
@@ -193,7 +217,8 @@ func (y *yamlSource) begin(lex *tabnas.Lex, flow *flowScanState) {
 
 func (y *yamlSource) save() {
 	y.undo = y.undo[:0]
-	y.snap = sourceSnap{y.end, len(y.hist), len(y.breaks), y.jSig, y.jQuote, y.jPrev, y.jSkip, y.jComment, y.rows, y.rowCR}
+	y.snap = sourceSnap{y.end, len(y.hist), len(y.breaks), y.jSig, y.jQuote, y.jPrev, y.jSkip, y.jComment, y.rows, y.rowCR,
+		len(y.cmFrom), y.cmScan, y.cmSync, y.cmLastTo, y.cmLastNode}
 	if y.saveHook != nil {
 		y.saveHook()
 	}
@@ -217,6 +242,9 @@ func (y *yamlSource) restore() {
 	y.breaks = y.breaks[:s.breaks]
 	y.jSig, y.jQuote, y.jPrev, y.jSkip, y.jComment = s.jSig, s.jQuote, s.jPrev, s.jSkip, s.jComment
 	y.rows, y.rowCR = s.rows, s.rowCR
+	y.cmFrom, y.cmTo = y.cmFrom[:s.cmCount], y.cmTo[:s.cmCount]
+	y.cmScan, y.cmSync = s.cmScan, s.cmSync
+	y.cmLastTo, y.cmLastNode = s.cmLastTo, s.cmLastNode
 	if y.restoreHook != nil {
 		y.restoreHook()
 	}
@@ -391,6 +419,15 @@ func (y *yamlSource) sync(to int) {
 			continue
 		}
 		y.rowCR = false
+		// A comment the engine reads is white space to the flow colon; its
+		// line breaks above are counted as any others.
+		for y.cmSync < len(y.cmFrom) && y.cmTo[y.cmSync] <= a {
+			y.cmSync++
+		}
+		if y.cmSync < len(y.cmFrom) && y.cmFrom[y.cmSync] <= a {
+			y.jQuote, y.jSkip, y.jComment, y.jPrev = 0, false, false, ' '
+			continue
+		}
 		if y.jComment {
 			continue
 		}
@@ -440,6 +477,84 @@ func (y *yamlSource) trim() {
 	}
 	y.hist = append(y.hist[:0], y.hist[dead:]...)
 	y.histLow = keep
+}
+
+// cmTrim drops the comments both scans have passed, once they are as many
+// as those kept, so that a text of many comments keeps a few and each is
+// moved a constant number of times. Mirrors cmTrim in src/yaml.ts.
+func (y *yamlSource) cmTrim() {
+	dead := y.cmScan
+	if y.cmSync < dead {
+		dead = y.cmSync
+	}
+	if dead < 64 || dead < len(y.cmFrom)-dead {
+		return
+	}
+	y.cmFrom = append(y.cmFrom[:0], y.cmFrom[dead:]...)
+	y.cmTo = append(y.cmTo[:0], y.cmTo[dead:]...)
+	y.cmScan -= dead
+	y.cmSync -= dead
+}
+
+// noteComment notes the comment the engine's comment matcher reads at the
+// cursor, where the matcher has declined the cut: the comment markers it
+// has, line comments first and the longest start first, as it tries them.
+// A line comment runs to the line's end, a block comment past its end
+// marker; one with no end is the engine's error, and noted as nothing.
+// Mirrors noteComment in src/yaml.ts.
+func (y *yamlSource) noteComment() {
+	cfg := y.lex.Config
+	if cfg == nil || !cfg.CommentLex {
+		return
+	}
+	at := y.pos()
+	if n := len(y.cmFrom); n > 0 && at < y.cmTo[n-1] {
+		return
+	}
+	note := func(e int) {
+		y.cmFrom = append(y.cmFrom, at)
+		y.cmTo = append(y.cmTo, e)
+	}
+	for _, start := range cfg.CommentLine {
+		if start == "" || !y.holds(at, start) {
+			continue
+		}
+		e := at + len(start)
+		for c := y.at(e); c >= 0 && c != '\n' && c != '\r'; c = y.at(e) {
+			e++
+		}
+		note(e)
+		return
+	}
+	for _, pair := range cfg.CommentBlock {
+		start, end := pair[0], pair[1]
+		if start == "" || end == "" || !y.holds(at, start) {
+			continue
+		}
+		e := at + len(start)
+		for {
+			c := y.at(e)
+			if c < 0 {
+				return
+			}
+			if byte(c) == end[0] && y.holds(e, end) {
+				break
+			}
+			e++
+		}
+		note(e + len(end))
+		return
+	}
+}
+
+// holds reports whether the source at position a holds word.
+func (y *yamlSource) holds(a int, word string) bool {
+	for k := 0; k < len(word); k++ {
+		if y.at(a+k) != int(word[k]) {
+			return false
+		}
+	}
+	return true
 }
 
 // lineStart is the source position of the start of the line that holds

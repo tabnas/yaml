@@ -37,6 +37,7 @@
 //! `go/column_units_test.go` was written for.
 
 use std::cell::Cell;
+use std::sync::Arc;
 
 use tabnas::{Context, Lexer, Point, Rule, Site, Token, Value};
 
@@ -440,6 +441,8 @@ pub(crate) fn yaml_matcher(
     // The flow scan goes on from where it stopped, which a cut made again
     // begins from again: the copy keeps the text from there.
     let flow_from = state::usize_at(context, state::FLOW_POS);
+    let comment_from = state::usize_at(context, state::FLOW_CM);
+    let mut declined = None;
     let ready = {
         let src = kept.src(lexer.source(), &touched);
         if kept.windowed() {
@@ -453,10 +456,20 @@ pub(crate) fn yaml_matcher(
         // The text check compensates; see `crate::text::check`.
         let moved = act.token.is_none() && act.bad.is_none() && act.si != start;
         state::set_flag(context, state::MOVED, moved);
+        if act.token.is_none() && act.bad.is_none() {
+            declined = Some(act.si);
+        }
         ready(src, &point, act)
     };
+    // Where the matcher declines, a comment the engine's comment matcher
+    // reads is noted for the scans that read the source as the lexer does.
+    if let Some(at) = declined {
+        let options = Arc::clone(&context.options);
+        kept.note_comment(lexer.source(), at, &options);
+    }
     if !again {
         kept.trim(flow_from);
+        kept.trim_comments(comment_from);
     }
     let windowed = kept.windowed();
     kept.store(context);

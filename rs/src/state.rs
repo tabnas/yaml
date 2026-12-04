@@ -68,6 +68,15 @@ pub(crate) const FLOW_POS: &str = "yamlFlowPos";
 pub(crate) const FLOW_UPTO: &str = "yamlFlowUpTo";
 pub(crate) const FLOW_SQ: &str = "yamlFlowSingle";
 pub(crate) const FLOW_DQ: &str = "yamlFlowDouble";
+/// The comments the engine reads, which the flow scan steps over whole
+/// ([`crate::source::Comments`]): the number of the next it has to pass,
+/// and of the last it passed where it ends (-1 for none) and whether a
+/// node may start after it, as at its start. That is all [`starts_node`]
+/// asks of a comment, since no other can end where its walk back over
+/// blanks stops.
+pub(crate) const FLOW_CM: &str = "yamlFlowComment";
+pub(crate) const FLOW_CM_TO: &str = "yamlFlowCommentTo";
+pub(crate) const FLOW_CM_NODE: &str = "yamlFlowCommentNode";
 
 /// Set when the YAML matcher moved the cursor in this lexer call and
 /// produced no token. See [`crate::text::check`].
@@ -345,6 +354,9 @@ pub(crate) fn initialise(context: &mut Context) {
     set_usize(context, FLOW_UPTO, 0);
     set_flag(context, FLOW_SQ, false);
     set_flag(context, FLOW_DQ, false);
+    set_usize(context, FLOW_CM, 0);
+    set_num(context, FLOW_CM_TO, -1.0);
+    set_flag(context, FLOW_CM_NODE, false);
 }
 
 /// Bring the flow-collection depth cache up to `target`, a byte offset.
@@ -375,16 +387,43 @@ pub(crate) fn update_flow(context: &mut Context, src: Src<'_>, target: usize) {
         flag(context, FLOW_DQ),
     );
     let (mut depth, mut pos, mut single, mut double) = before;
+    let comments = src.comments();
+    let cm_before = (
+        usize_at(context, FLOW_CM),
+        num(context, FLOW_CM_TO).unwrap_or(-1.0),
+        flag(context, FLOW_CM_NODE),
+    );
+    let (mut cm, mut last_to, mut last_node) = cm_before;
     if target < up_to {
         depth = 0;
         pos = 0;
         single = false;
         double = false;
+        cm = comments.low();
+        last_to = -1.0;
     }
     set_usize(context, FLOW_UPTO, target);
     let target = src.clamp(target);
     let mut index = pos;
+    // The next comment the engine reads, which the scan steps over whole.
+    let mut next = comments.get(cm);
     while index < target {
+        if next.is_some_and(|(from, _)| from <= index) {
+            let mut inside = false;
+            while let Some((from, to)) = next.filter(|&(from, _)| from <= index) {
+                if index < to {
+                    index = to;
+                    inside = true;
+                }
+                last_node = depth == 0 && starts_node(src, from, (last_to, last_node));
+                last_to = to as f64;
+                cm += 1;
+                next = comments.get(cm);
+            }
+            if inside {
+                continue;
+            }
+        }
         let character = src.at(index) as u8;
         // Fast path: only ten bytes matter in any state.
         if !FLOW_SCAN_BYTES[usize::from(character)] {
@@ -440,7 +479,7 @@ pub(crate) fn update_flow(context: &mut Context, src: Src<'_>, target: usize) {
         }
         // Block context: only a node's first character opens anything.
         if matches!(character, b'{' | b'[' | b'"' | b'\'' | b'|' | b'>') {
-            if !starts_node(src, index) {
+            if !starts_node(src, index, (last_to, last_node)) {
                 // Inside a plain scalar, which nothing can open until it
                 // ends at `: `, ` #` or the end of the line: skip to there.
                 index = plain_scalar_rest(src, index);
@@ -473,6 +512,15 @@ pub(crate) fn update_flow(context: &mut Context, src: Src<'_>, target: usize) {
     if double != before.3 {
         set_flag(context, FLOW_DQ, double);
     }
+    if cm != cm_before.0 {
+        set_usize(context, FLOW_CM, cm);
+    }
+    if last_to.to_bits() != cm_before.1.to_bits() {
+        set_num(context, FLOW_CM_TO, last_to);
+    }
+    if last_node != cm_before.2 {
+        set_flag(context, FLOW_CM_NODE, last_node);
+    }
 }
 
 /// The bytes `update_flow` acts on: quotes, the escape backslash, the
@@ -496,13 +544,23 @@ fn is_space(byte: u8) -> bool {
 /// Whether the byte at `index` (block context) is the first character of
 /// a node: first on its line, or after a `: ` / `- ` / `? ` indicator, a
 /// `---` marker, or a node property (`&anchor`, `!tag`) that itself starts
-/// a node. Anything else is inside a plain scalar. Mirrors the canonical
-/// `startsYamlNode`.
-fn starts_node(src: Src<'_>, index: usize) -> bool {
+/// a node. Anything else is inside a plain scalar. A comment the engine
+/// reads is white space, a line break inside it included: a node may
+/// start after it where one may start at it. `last` is the last comment
+/// the flow scan passed, where it ends (-1 for none) and whether a node may
+/// start after it. Mirrors the canonical `startsYamlNode`.
+fn starts_node(src: Src<'_>, index: usize, last: (f64, bool)) -> bool {
     let byte = |k: usize| src.at(k) as u8;
+    let ends_at = |k: usize| last.0 >= 0.0 && last.0 as usize == k;
+    if ends_at(index) {
+        return last.1;
+    }
     let mut p = index;
     while p > 0 && matches!(byte(p - 1), b' ' | b'\t') {
         p -= 1;
+    }
+    if p != index && ends_at(p) {
+        return last.1;
     }
     if p == 0 || matches!(byte(p - 1), b'\n' | b'\r') || (p == 3 && src.starts_with(0, BOM_TEXT)) {
         return true;
@@ -524,14 +582,14 @@ fn starts_node(src: Src<'_>, index: usize) -> bool {
         {
             return true;
         }
-        return starts_node(src, p);
+        return starts_node(src, p, last);
     }
     let mut w = p;
     while w > 0 && !is_space(byte(w - 1)) {
         w -= 1;
     }
     if byte(w) == b'&' || byte(w) == b'!' {
-        return starts_node(src, w);
+        return starts_node(src, w, last);
     }
     false
 }
