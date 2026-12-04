@@ -641,6 +641,24 @@ Keep the naming rule when you change the render.
   comment-only `...` region is not a document (`a\n...\n...` is one
   document, not two). The `stream` rule's open-phase `#DE` alt consumes
   and rotates without accumulating.
+- **A comment the engine reads is white space to the plugin's scans.**
+  Composed with jsonic, the engine reads `//` and `/* ... */` as
+  comments, and the yaml matcher runs before the engine's comment
+  matcher. Where the matcher declines and a comment starts, it notes the
+  comment's whole span (`noteComment` in `ts/src/yaml.ts`, the same name
+  in `go/source.go`, `Kept::note_comment` in `rs/src/source.rs`), by the
+  comment definitions the engine reads with, in the engine's order. The
+  flow scan steps over a noted span, the test for a node's start reads
+  through one to what is before it, and the flow colon's question passes
+  it by. Before, the scans read such a comment as text: a `[` after a
+  `*/` was taken for the rest of a plain scalar, a `|` at a line's start
+  inside one for a block scalar that hid the lines below, and a `]` or a
+  quote inside one in a flow collection was counted. So `a: /* c */ [x,
+  y]` read as a list of the one string `x, y]`, and a comment over
+  several lines did the same to every flow collection below it. The
+  spans are a sorted list that is trimmed as the scans pass it, and they
+  are part of the state a cut made again restores. `comments.tsv` pins
+  the shapes in every runtime.
 - A pile of one-off debug scripts (`check_*.js`, `test_*.js`,
   `*_failing.txt`, etc.) are `.gitignore`d; don't commit them.
 
