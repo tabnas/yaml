@@ -32,18 +32,19 @@ Both of these were staged here and now run from `.github/workflows/`:
 
   It is standalone rather than an arm of `ci.yml`, because `ci.yml`
   calls the org-shared polyglot workflow, which takes no Rust input, so
-  the Rust port is gated without changing `tabnas/.github`. The job
-  clones `parser`, `jsonic`, `json` and `support` beside the checkout:
-  `rs/Cargo.toml` resolves all four as path dependencies on siblings.
-  All four are on crates.io, but the committed manifest stays path-only.
+  the Rust port is gated without changing `tabnas/.github`. Every crate
+  comes from crates.io at the version `rs/Cargo.lock` records, and no
+  other repository is cloned. Until 10 December 2026 the job cloned
+  `parser`, `jsonic`, `json` and `support` beside the checkout, for a
+  manifest that took them by path.
 
   Its `paths` lists name the grammar and its embedder as well as `rs/`,
   because `rs/src/lib.rs` carries a generated copy of
   `yaml-grammar.jsonic` and `rs/tests/grammar_test.rs` compares the two.
 
-  The lock check is deliberately not blanket `--locked`, which would
-  turn a sibling's release into a red build on every pull request here,
-  including ones touching no Rust. See the comment in `ci/rust/run.sh`.
+  Every cargo command runs `--locked`, so the gate tests the resolution
+  the committed lock records, and a dependency moved without its lock
+  fails. See the comment in `ci/rust/run.sh`.
 
 - **`docs.yml`** — the prose gate: Vale over the reader-facing pages at
   the levels set in `.vale.ini`, on the file list

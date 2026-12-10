@@ -32,17 +32,15 @@ and this file only covers what is specific to this crate.
 | `tests/perf_test.rs` | `parse` reuses its instance; parse time grows about linearly |
 | `tests/window_test.rs` | a parse from a reader: `make()` declares `lex.window`; every fixture row, suite case and schema input, long tokens and a long document, from a reader as whole, under small windows too; and a reader read no further than the window needs |
 | `tests/version_test.rs` | `Cargo.toml` == `VERSION` == `ts/package.json` == `go/yaml.go` |
-| `tests/install_test.rs` | `README.md`'s install section names every sibling checkout the path-dependency closure reaches, and every crate a consumer lists |
+| `tests/install_test.rs` | `README.md`'s install section names every crate a consumer lists, each by a crates.io version that admits the one this crate builds against, and no checkout to clone; `Cargo.toml` takes no dependency by a path that leaves the repository |
 | `tests/common/mod.rs` | shared helpers: the spec directory, the repository root, value conversion |
 | `README.md` | the crate front page; its `rust` fences are doctests of this crate |
 
-Crate `tabnas-yaml`, library `tabnas_yaml`. The engine (`tabnas`), the
-jsonic grammar (`tabnas-jsonic`) and the fixture runner
-(`tabnas-support`, dev only) are **path dependencies on sibling
-checkouts** (`../../parser/rs`, `../../jsonic/rs`, `../../support/rs`),
-and jsonic takes `../../json/rs` in turn. They are on crates.io, but the
-committed manifest names them by path alone, so there is no registry
-version to fall back on.
+Crate `tabnas-yaml`, library `tabnas_yaml`. The engine (`tabnas`, the
+crates.io package `tabnas-parser`), the jsonic grammar (`tabnas-jsonic`)
+and the fixture runner (`tabnas-support`, dev only) come from
+**crates.io**, and jsonic brings `tabnas-json` in turn, at the versions
+`Cargo.lock` records: no checkout beside this repository is read.
 
 ```bash
 cargo build --all-targets
@@ -52,8 +50,8 @@ cargo fmt
 ```
 
 `make test-rs` from the repository root is the fast loop; `ci/rust/run.sh`
-is the full gate and adds `fmt --check`, the sibling-checkout check, the
-lockfile check and the MSRV pin.
+is the full gate and adds `fmt --check`, `--locked` on every command and
+the MSRV pin.
 
 ## Per-parse state lives in the context
 

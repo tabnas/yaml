@@ -55,6 +55,30 @@ script or loop you write, and anything sent to the background.
 
 A quick command that finishes within 30 seconds needs nothing extra.
 
+## Core principle: every port depends on published releases
+
+**Every port depends only on published releases of its dependencies.**
+This is the maintainer's instruction: "for all ports, ts,go,rs, each
+repo MUST use public published versions of deps". It covers TypeScript,
+Go and Rust alike, and every manifest this repository commits:
+
+- **A committed manifest names a published version**: an npm range that
+  the npm registry resolves, a Go module version on the module proxy, a
+  crates.io version. Never a `file:`, `link:` or `portal:` specifier or
+  a bare path, a `replace` that leaves this repository, a committed
+  `go.work`, or a Cargo `path` that leaves this repository. A path inside
+  this repository, to a harness or a benchmark of its own, names no
+  other repository and stays.
+- **CI resolves what a consumer resolves.** Every workflow builds and
+  tests this repository against the registries, at the versions its
+  manifests and lockfiles name. None clones, links or builds another
+  repository in place of a dependency.
+- **A change in another repository arrives by its release.** It is
+  published there first, and this repository's manifest then moves to
+  that release, its latest, as the first core principle has it. A
+  sibling checkout linked for local work is never committed, and a test
+  passed against one says nothing of what a consumer installs.
+
 ## What this project is
 
 `@tabnas/yaml` is a **grammar plugin that parses a core subset of YAML**
@@ -147,7 +171,7 @@ j.parse('name: Alice\nitems:\n  - one\n  - two\n')
 |---|---|
 | [`ts/`](ts/) | **Canonical** TypeScript implementation — the `@tabnas/yaml` package. The entire plugin (lexer matcher + grammar wiring + scalar/anchor/tag handling) lives in the single large [`ts/src/yaml.ts`](ts/src/yaml.ts). Depends on `@tabnas/jsonic` and `@tabnas/parser`. |
 | [`go/`](go/) | Go port — `github.com/tabnas/yaml/go`. The whole plugin is in [`go/yaml.go`](go/yaml.go), with the source as its scans read it, through the window, in [`go/source.go`](go/source.go); the package's `const VERSION` lives in `yaml.go`. Module path is `github.com/tabnas/yaml/go`; its dependencies are whatever [`go/go.mod`](go/go.mod) requires (see below). |
-| [`rs/`](rs/) | Rust port — crate `tabnas-yaml`, library `tabnas_yaml`. The plugin is [`rs/src/lib.rs`](rs/src/lib.rs) (options, grammar, rule wiring, entry points) with the lexer in `rs/src/lex.rs`, the scalar handlers in `rs/src/text.rs`, the per-parse state in `rs/src/state.rs` and the source as the scans read it, through the window, in `rs/src/source.rs`; `pub const VERSION` lives in `lib.rs`. Path dependencies on sibling checkouts of **parser**, **jsonic** (and **json** beneath it) and, for tests, **support**. |
+| [`rs/`](rs/) | Rust port — crate `tabnas-yaml`, library `tabnas_yaml`. The plugin is [`rs/src/lib.rs`](rs/src/lib.rs) (options, grammar, rule wiring, entry points) with the lexer in `rs/src/lex.rs`, the scalar handlers in `rs/src/text.rs`, the per-parse state in `rs/src/state.rs` and the source as the scans read it, through the window, in `rs/src/source.rs`; `pub const VERSION` lives in `lib.rs`. Depends on the published crates of **parser** (`tabnas-parser`), **jsonic** (and **json** beneath it) and, for tests, **support**, from crates.io. |
 | [`alchemy/render.alc`](alchemy/render.alc) | **YAML's render**, an [alchemy](https://github.com/tabnas/alchemy) library whose entry point `yaml-render` writes a tree's events as one YAML document. The manifest's `translate` object names it and every runtime embeds it (`npm run embed` in `ts/` writes the copies); see [The translation parts](#the-translation-parts). |
 | [`yaml-grammar.jsonic`](yaml-grammar.jsonic) | **Single source of truth for the grammar**, written in jsonic syntax. Lives at the **repo root** and is embedded verbatim into `ts/src/yaml.ts`, `go/yaml.go` and `rs/src/lib.rs` by [`ts/embed-grammar.js`](ts/embed-grammar.js). Do not edit the embedded copies by hand — edit the `.jsonic` and re-run the embed. |
 | [`test/spec/`](test/spec/) | **Repo-root shared fixtures**, auto-discovered and run by all three runtimes: `*.tsv` files with an `input`/`expected`/`opts` header row. See [`test/AGENTS.md`](test/AGENTS.md) for the exact format. |
@@ -206,18 +230,26 @@ says how each resolves them, and does not restate the versions.
   imports support), with json indirect. It carries **no `replace`**,
   and a committed one is a bug: pointing a module at a sibling checkout
   is local wiring (see "Never commit the local wiring" below).
-- **Rust** (`rs/Cargo.toml`): `tabnas = { package = "tabnas-parser", path = "../../parser/rs" }` and
-  `tabnas-jsonic = { path = "../../jsonic/rs" }`, with
-  `tabnas-support = { path = "../../support/rs" }` as a dev-dependency.
-  jsonic takes `tabnas-json = { path = "../../json/rs" }` in turn, so
-  four sibling checkouts have to be present. The crates are on
-  crates.io, but the committed manifest names them by path alone, so
-  there is no registry version to fall back on.
-  `ci/rust/run.sh` checks for all four before it runs anything.
+- **Rust** (`rs/Cargo.toml`): `tabnas = { package = "tabnas-parser", version = "X.Y.Z" }` and
+  `tabnas-jsonic = "X.Y.Z"`, with
+  `tabnas-support = { version = "X.Y.Z", features = ["serde_json"] }` as
+  a dev-dependency, each a crates.io requirement at its latest release;
+  `tabnas-json` comes in through `tabnas-jsonic`. `rs/Cargo.lock` is
+  committed and records each crate's registry source and checksum, and
+  `ci/rust/run.sh` runs every cargo command `--locked`, so the gate tests
+  the resolution the lock records: moving a dependency to a newer
+  release is a commit of `rs/Cargo.toml` and `rs/Cargo.lock` together.
+  Until 10 December 2026 the manifest took them by path from sibling
+  checkouts, which the maintainer ruled wrong that day.
 
-So only the Rust side needs sibling checkouts: clone `parser`, `jsonic`,
-`json` and `support` from `https://github.com/tabnas/` next to this repo.
-CI checks the whole closure out and builds it first.
+So no runtime needs a checkout beside this repository, and CI uses none:
+the shared `polyglot-ci.yml` that `.github/workflows/ci.yml` calls
+installs from npm and resolves from the Go module proxy, and
+`.github/workflows/rust.yml` builds from crates.io, each at the versions
+the manifests and lockfiles name, as a consumer gets them. For local
+work across repositories, admin's `make link` links sibling checkouts
+over the registry copies without editing a tracked file. Nothing it
+links is committed, and a run against a link says nothing of a release.
 
 ## Authority and alignment rules
 
@@ -730,7 +762,8 @@ cargo clippy --all-targets --all-features -- -D warnings
 
 `--all-targets` does not include doctests, so the README examples need
 the second command. `ci/rust/run.sh` is the full gate and adds
-`fmt --check`, the sibling-checkout check and the lockfile check.
+`fmt --check` and `--locked` on every command, so it tests the
+resolution `rs/Cargo.lock` records.
 
 The repo-root [`Makefile`](Makefile) (adapted from voxgig/util) wraps
 all three: `make` / `make build` / `make test` run the TS, Go and Rust
@@ -856,10 +889,11 @@ The steps, in order:
    ```
 
    **Removing the lockfile is not enough on its own.** It does not touch
-   `node_modules`, and the sibling symlinks that make local development work
-   (`ts/node_modules/@tabnas/…` pointing at a checkout) survive it — the
-   suite then passes against unreleased code while appearing to verify the
-   published one. Reinstalling is the part that matters.
+   `node_modules`, and a sibling linked for local work
+   (`ts/node_modules/@tabnas/…` pointing at a checkout, admin's
+   `make link`) survives it — the suite then passes against unreleased
+   code while appearing to verify the published one. Reinstalling is the
+   part that matters.
 
    The clean install covers the doc examples too:
    `ts/test/doc-examples.test.*` resolves a doc example's `require`
@@ -1116,21 +1150,26 @@ debug is a `"*"` devDependency, plain `npm test` runs it.
 ## CI
 
 `.github/workflows/ci.yml` is a thin caller to the org-standard reusable
-workflow `tabnas/.github/.github/workflows/polyglot-ci.yml@main`, passing
-`deps: "parser support debug json jsonic"`. The matrix
-(`ubuntu`/`windows`/`macos`), the `core.autocrlf false` setting (CRLF
-corrupts the `.tsv` fixtures) and the sibling-clone strategy all live in
-that reusable workflow, not in this repo.
+workflow `tabnas/.github/.github/workflows/polyglot-ci.yml@main`, with no
+`deps`, so the shared workflow clones and links no other repository:
+every dependency comes from npm and the Go module proxy, at the version
+this repository's manifests name, as a consumer gets it (admin ADR-34).
+Until 10 December 2026 it passed `deps: "parser support debug json
+jsonic"` and built those siblings from their `main`. The matrix
+(`ubuntu`/`windows`/`macos`) and the `core.autocrlf false` setting (CRLF
+corrupts the `.tsv` fixtures) live in that reusable workflow, not in
+this repo.
 
 **A Go job does run.** `run-ts` and `run-go` both default to `true` in the
 reusable workflow and this repo overrides neither, so `go build ./...` and
 `go test ./...` run on `ubuntu` / `macos` alongside the TS matrix.
 `.github/workflows/release.yml` handles releases.
 
-**The Rust gate runs from `.github/workflows/rust.yml`.** Change it
-there, in a reviewed pull request: session credentials can push workflow
-changes (admin `DECISIONS.md` ADR-8, as amended 2026-09-24). They still
-cannot push tags, so a release is dispatched (see "Releasing"). Run
+**The Rust gate runs from `.github/workflows/rust.yml`**, with every
+crate from crates.io and no other repository cloned. Change it there, in
+a reviewed pull request: session credentials can push workflow changes
+(admin `DECISIONS.md` ADR-8, as amended 2026-09-24). They still cannot
+push tags, so a release is dispatched (see "Releasing"). Run
 `ci/rust/run.sh` locally too: it is the same script the workflow calls,
 so the two cannot drift.
 
