@@ -33,8 +33,8 @@ go get github.com/tabnas/yaml/go
 ```
 
 Rust does not need a checkout either: `cargo add tabnas-yaml tabnas-jsonic
-tabnas-parser`, all three on crates.io; [`rs/README.md`](rs/README.md) also
-shows how to build them from sibling checkouts.
+tabnas-parser`, all three on crates.io; [`rs/README.md`](rs/README.md) shows
+the manifest that gives.
 
 
 ## One tiny example

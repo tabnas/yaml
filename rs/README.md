@@ -203,18 +203,13 @@ crates.io. The engine's package is `tabnas-parser`, imported in code as
 cargo add tabnas-yaml tabnas-jsonic tabnas-parser
 ```
 
-To build from source instead, as this repository's own `Cargo.toml`
-does, they are consumed as **sibling checkouts**, the standard tabnas
-development model. Three of them have to be cloned next to this repository:
-`https://github.com/tabnas/parser`, `https://github.com/tabnas/jsonic`
-and `https://github.com/tabnas/json`. Two of them are pointed at
-directly:
+Or list them in `Cargo.toml` by hand:
 
 ```toml
 [dependencies]
-tabnas-yaml = { path = "../yaml/rs" }
-tabnas = { package = "tabnas-parser", path = "../parser/rs" }
-tabnas-jsonic = { path = "../jsonic/rs" }
+tabnas-yaml = "0.5"
+tabnas-parser = "0.12"
+tabnas-jsonic = "0.7"
 ```
 
 All three entries are needed. A crate's dependencies are not passed on
@@ -222,15 +217,11 @@ to its dependents, so `tabnas-yaml` alone puts neither `tabnas` nor
 `tabnas-jsonic` in the extern prelude, and the examples above name both.
 Only `YamlError` is re-exported.
 
-The `json` checkout takes no entry of its own and still has to be on
-disk: `tabnas-jsonic` depends on it by the path `../../json/rs`, so
-without it the build stops during resolution, before anything is
-compiled. Those four crates, this one included, are the whole closure:
-`tabnas-json` depends only on `tabnas`, and a path dependency's own
-dev-dependencies are never resolved, so nothing further is pulled in.
-Building this crate's test suite is the exception: it needs
-`https://github.com/tabnas/support` beside the repository as well, for
-the shared fixture runner.
+This repository's own `Cargo.toml` takes the engine and the jsonic
+grammar from crates.io the same way, and the strict-JSON core
+`tabnas-json` comes with `tabnas-jsonic`, so a clone of this repository
+builds on its own. The test suite takes the shared fixture runner,
+`tabnas-support`, from crates.io as well.
 
 ## Differences from the canonical TypeScript
 
@@ -338,15 +329,17 @@ the process rather than the parser.
 
 ## Build and test
 
-The engine, the jsonic core and the fixture runner are path dependencies
-on sibling checkouts, so there is nothing to fetch:
+The engine, the jsonic core and the fixture runner come from crates.io,
+at the versions `Cargo.lock` records, and cargo fetches them on the
+first build:
 
 ```bash
 cargo test --all-targets
 ```
 
 Or, from the repository root, `make test-rs`. For what CI would say,
-including formatting and the lockfile check, run `ci/rust/run.sh`.
+including formatting and `--locked` on every command, run
+`ci/rust/run.sh`.
 
 The suite runs every shared `../test/spec/*.tsv` fixture, the same files
 the TypeScript and Go suites run, and the whole vendored conformance
