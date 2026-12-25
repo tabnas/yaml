@@ -88,8 +88,10 @@ closed explicitly (`...`).
 
 Anchors, pending anchors, tag-handle mappings, the incremental
 flow-depth cache (`flowScanState`), and the stream accumulators are all
-*per-parse* state, reset on the first lex call of each parse. Anchor
-resolution is two-phase because the lexer pre-fetches: an alias
+*per-parse* state. Each parse keeps its own in its context, as the
+`yamlParse` value of `state.go`, so an instance holds nothing from one
+parse to the next and is safe to parse with concurrently.
+Anchor resolution is two-phase because the lexer pre-fetches: an alias
 (`*name`) may be lexed before the anchor it refers to is finalised. The
 matcher resolves an alias immediately when the anchor is known, and
 otherwise defers it for a rule handler to resolve once the anchor table

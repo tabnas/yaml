@@ -146,7 +146,7 @@ j.parse('name: Alice\nitems:\n  - one\n  - two\n')
 | Path | What it is |
 |---|---|
 | [`ts/`](ts/) | **Canonical** TypeScript implementation — the `@tabnas/yaml` package. The entire plugin (lexer matcher + grammar wiring + scalar/anchor/tag handling) lives in the single large [`ts/src/yaml.ts`](ts/src/yaml.ts). Depends on `@tabnas/jsonic` and `@tabnas/parser`. |
-| [`go/`](go/) | Go port — `github.com/tabnas/yaml/go`. The whole plugin is in [`go/yaml.go`](go/yaml.go), with the source as its scans read it, through the window, in [`go/source.go`](go/source.go); the package's `const VERSION` lives in `yaml.go`. Module path is `github.com/tabnas/yaml/go`; its dependencies are whatever [`go/go.mod`](go/go.mod) requires (see below). |
+| [`go/`](go/) | Go port — `github.com/tabnas/yaml/go`. The whole plugin is in [`go/yaml.go`](go/yaml.go), with the source as its scans read it, through the window, in [`go/source.go`](go/source.go) and the state a parse works with, kept in its context, in [`go/state.go`](go/state.go); the package's `const VERSION` lives in `yaml.go`. Module path is `github.com/tabnas/yaml/go`; its dependencies are whatever [`go/go.mod`](go/go.mod) requires (see below). |
 | [`rs/`](rs/) | Rust port — crate `tabnas-yaml`, library `tabnas_yaml`. The plugin is [`rs/src/lib.rs`](rs/src/lib.rs) (options, grammar, rule wiring, entry points) with the lexer in `rs/src/lex.rs`, the scalar handlers in `rs/src/text.rs`, the per-parse state in `rs/src/state.rs` and the source as the scans read it, through the window, in `rs/src/source.rs`; `pub const VERSION` lives in `lib.rs`. Path dependencies on sibling checkouts of **parser**, **jsonic** (and **json** beneath it) and, for tests, **support**. |
 | [`alchemy/render.alc`](alchemy/render.alc) | **YAML's render**, an [alchemy](https://github.com/tabnas/alchemy) library whose entry point `yaml-render` writes a tree's events as one YAML document. The manifest's `translate` object names it and every runtime embeds it (`npm run embed` in `ts/` writes the copies); see [The translation parts](#the-translation-parts). |
 | [`yaml-grammar.jsonic`](yaml-grammar.jsonic) | **Single source of truth for the grammar**, written in jsonic syntax. Lives at the **repo root** and is embedded verbatim into `ts/src/yaml.ts`, `go/yaml.go` and `rs/src/lib.rs` by [`ts/embed-grammar.js`](ts/embed-grammar.js). Do not edit the embedded copies by hand — edit the `.jsonic` and re-run the embed. |
@@ -154,7 +154,7 @@ j.parse('name: Alice\nitems:\n  - one\n  - two\n')
 | [`test/yaml-test-suite/`](test/yaml-test-suite/) | The upstream YAML Test Suite corpus, vendored verbatim and run by **all three** runtimes, plus the two shared ledgers every runner reads: [`test/yaml-test-suite-lenient.tsv`](test/yaml-test-suite-lenient.tsv) (`error` cases this parser accepts) and [`test/yaml-test-suite-unparsed.tsv`](test/yaml-test-suite-unparsed.tsv) (parse-only cases it still rejects). |
 | [`test/yaml-test-schema/`](test/yaml-test-schema/) | The YAML Test Schema's core-schema corpus, vendored verbatim with its licence, and run by **all three** runtimes against the ledger [`test/yaml-test-schema-deviations.tsv`](test/yaml-test-schema-deviations.tsv). See its [`README.md`](test/yaml-test-schema/README.md). |
 | [`ts/test/`](ts/test/) | TS `*.test.ts` suites (compiled to `dist-test/`): `yaml.test.ts` (unit), `parity.test.ts` (the shared `test/spec/*.tsv` fixtures), `yaml-test-suite.test.ts` (official corpus), `yaml-test-schema.test.ts` (the scalar-resolution corpus), `doc-examples.test.ts`, `debug-model.test.ts` (the `@tabnas/debug` composition test), `window.test.ts` (a parse from a reader: see [Reading from a reader](#reading-from-a-reader)). |
-| [`go/`](go/) `*_test.go` | Go suites: `yaml_test.go` + `yaml_scenarios_test.go` (unit), `parity_test.go` (`TestSpec` runs the shared `test/spec/*.tsv` fixtures), `parity_regression_test.go` (TS/Go parity regressions), `yaml_test_suite_test.go` (official corpus), `yaml_test_schema_test.go` (the scalar-resolution corpus), `guide_test.go` (the guide's relaxed-JSON recipe), `window_test.go` (a parse from a reader), `rule_history_test.go` (a parse with the engine's rule history bounded), plus `bench_test.go` / `perf_test.go` / `scaling_test.go` (performance). |
+| [`go/`](go/) `*_test.go` | Go suites: `yaml_test.go` + `yaml_scenarios_test.go` (unit), `parity_test.go` (`TestSpec` runs the shared `test/spec/*.tsv` fixtures), `parity_regression_test.go` (TS/Go parity regressions), `yaml_test_suite_test.go` (official corpus), `yaml_test_schema_test.go` (the scalar-resolution corpus), `guide_test.go` (the guide's relaxed-JSON recipe), `window_test.go` (a parse from a reader), `rule_history_test.go` (a parse with the engine's rule history bounded), `concurrency_test.go` (parses of one parser at once, and one inside another), plus `bench_test.go` / `perf_test.go` / `scaling_test.go` (performance). |
 | [`ts/doc/`](ts/doc/), [`go/doc/`](go/doc/) | Per-runtime Diataxis guides (`yaml-ts.md`, `yaml-go.md`) and the generated railroad diagram (`ts/doc/grammar.{svg,txt}`), which `npm run diagram` in `ts/` regenerates and `ts/test/grammar-diagram.test.js` holds to the grammar. |
 | [`bench/`](bench/) | TS benchmark harness (`bench/ts/*.mjs`, fixtures generated by `bench/fixtures/generate.mjs`); the Go side benches via `go/bench_test.go`. |
 
@@ -555,13 +555,29 @@ Keep the naming rule when you change the render.
   copy in Rust, which wrote such a number as null; `anchors-aliases.tsv`
   pins the copy. The TypeScript copy defines each key as an own
   property, so a key `__proto__` stays a key.
-- **The Rust port keeps its per-parse state in the parse context.** The
-  TS and Go plugins close over thirteen variables (anchors, pending
-  anchors, pending tokens, tag handles, the stream accumulators, the
-  flow-depth cache) and reset them on the first lexer call of a parse.
-  `Tabnas::parse` takes `&self` and the instance is `Send + Sync`, so the
-  Rust port cannot: every one of those lives in `Context::u` under a
-  `yaml` prefix (`rs/src/state.rs`). It also carries a VIRTUAL cursor
+- **The Go and Rust ports keep their per-parse state in the parse
+  context.** The TS plugin closes over thirteen variables (anchors,
+  pending anchors, pending tokens, tag handles, the stream accumulators,
+  the flow-depth cache) and resets them on the first lexer call of a
+  parse, which holds while one parse runs at a time (a parse that a
+  subscriber or a rule's action begins inside another, on the same
+  instance, takes the outer one's state). Neither port can count on
+  that. A Go instance is shared by goroutines, and `Parse` keeps one for
+  the whole process: the Go port once reset the same variables the same
+  way, and a parse begun before another had ended took that one's state
+  from under it, so a well-formed document was refused or read as
+  another value. They are now the fields of one `yamlParse`
+  (`go/state.go`) in the context's bag, `ctx.U`, under the key `yaml`,
+  which a rule's handlers reach through their context and the lexer's
+  through `lex.Ctx`; a lexer driven by hand, with no context, has its
+  state kept by the plugin, one such lexer at a time.
+  `go/concurrency_test.go` holds it over every text the repository has:
+  each reads the same with another parse begun and ended on the same
+  instance after a token of it, and on several goroutines at once, where
+  `go test -race` also holds that no parse writes what another reads.
+  `Tabnas::parse` takes `&self` and the instance is `Send + Sync`, so in
+  Rust every one of those lives in `Context::u` under a `yaml` prefix
+  (`rs/src/state.rs`). The Rust port also carries a VIRTUAL cursor
   there, because the canonical matcher assigns columns the engine's own
   advancement would not produce and `@val-set-el-in` reads one. See the
   module note at the top of `rs/src/lex.rs`.
@@ -571,8 +587,8 @@ Keep the naming rule when you change the render.
   mapping's node, and the `map` rule's after-close leaves that mapping
   unmerged. The node is the mark because every pair of a mapping shares
   it: a WeakSet of nodes in TypeScript, which needs no reset since every
-  parse builds fresh ones; a map of nodes in Go, reset with the thirteen
-  variables above; an entry in `Context::u` in Rust, named by the node
+  parse builds fresh ones; a map of nodes in Go, part of the parse's
+  state above; an entry in `Context::u` in Rust, named by the node
   cell's address. A quoted explicit key (`? "<<"`) is a `#ST` token too,
   as an implicit one is.
 - **A child's value is read from the child alone, in Go as in
@@ -909,8 +925,8 @@ The steps, in order:
    workflow **has no test step** — it reads `main`, builds against
    already-published dependencies, publishes and tags. The bump commit's
    own CI is the only gate there is, and after the merge that is `ci.yml`,
-   `deps-gate.yml` and `rust.yml`, whose path filter matches the bump's
-   `ts/package.json` change.
+   `deps-gate.yml`, and `rust.yml` and `go-race.yml`, whose path filters
+   match the bump's `ts/package.json` and `go/yaml.go` changes.
 
    An npm version is immutable, and a Go module tag is worse: proxy.golang.org caches module versions permanently,
    so a `go/vX.Y.Z` naming the wrong commit cannot be moved, only
@@ -1126,6 +1142,14 @@ that reusable workflow, not in this repo.
 reusable workflow and this repo overrides neither, so `go build ./...` and
 `go test ./...` run on `ubuntu` / `macos` alongside the TS matrix.
 `.github/workflows/release.yml` handles releases.
+
+**The Go suite also runs under the race detector, from
+`.github/workflows/go-race.yml`**, on a change under `go/` or `test/`.
+The reusable workflow runs it without the detector, and a Go instance is
+shared by goroutines: the detector is what reports a parse that writes
+where another reads, whatever the answers were
+(`go/concurrency_test.go`). Run it locally with
+`(cd go && go test -race .)`.
 
 **The Rust gate runs from `.github/workflows/rust.yml`.** Change it
 there, in a reviewed pull request: session credentials can push workflow

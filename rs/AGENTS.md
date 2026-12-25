@@ -58,10 +58,11 @@ lockfile check and the MSRV pin.
 ## Per-parse state lives in the context
 
 The TypeScript plugin closes over thirteen variables and resets them on
-the first lexer call of a parse, and the Go port carries the same
-thirteen per instance. Neither can be done here: `Tabnas::parse` takes
-`&self` and the instance is `Send + Sync`, so anything written during a
-parse has to belong to that parse.
+the first lexer call of a parse. That cannot be done here:
+`Tabnas::parse` takes `&self` and the instance is `Send + Sync`, so
+anything written during a parse has to belong to that parse. (Nor in Go,
+where an instance is shared by goroutines: the Go port keeps them in its
+context's bag too, as one struct, `go/state.go`.)
 
 Every one of them lives in `Context::u` instead, under a `yaml` prefix,
 through the accessors in `src/state.rs`: the anchors, the pending

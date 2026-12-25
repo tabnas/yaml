@@ -30,8 +30,9 @@ func Parse(src string) (any, error)
 Parses a YAML string and returns the resulting Go value. Uses a single
 lazily built parser instance shared across calls (building the YAML
 grammar dominates a parse), so repeated calls do not rebuild the engine.
-The shared instance only reads instance state during a parse, so `Parse`
-is safe for concurrent use.
+A parse keeps what it works with in a context of its own and only reads
+the instance, so `Parse` is safe for concurrent use, and so is parsing
+with one instance from `MakeJsonic`.
 
 ```go
 result, err := tabnasyaml.Parse("name: Alice\nitems:\n  - one\n  - two\n")

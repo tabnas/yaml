@@ -1,0 +1,51 @@
+# The Go port under the race detector.
+#
+# A Go instance is shared. `Parse` keeps one for the whole process, and a
+# host parses with the one `MakeJsonic` gave it on as many goroutines as
+# it has. What a parse works with is therefore the parse's own
+# (go/state.go), and go/concurrency_test.go holds the port to it by
+# parsing every text the repository has on several goroutines at once.
+# Run plainly, that test finds a parse that took another's state only
+# when the answer came out different. Under the detector every
+# unsynchronised write one parse makes where another reads is reported,
+# whatever the answers were.
+#
+# Standalone rather than an arm of ci.yml, for the reason rust.yml gives:
+# ci.yml calls the org-shared polyglot workflow, which runs the Go suite
+# without the detector, and this file needs no change in tabnas/.github.
+name: Go race
+
+# Runs on EVERY branch push, not just main, and the path lists are
+# written out twice, for the reasons docs.yml records.
+on:
+  # `branches` is set explicitly: a `push` trigger that names neither
+  # branches nor tags also matches TAG pushes (see rust.yml).
+  push:
+    branches: [ '**' ]
+    paths:
+      - 'go/**'
+      - 'test/**'
+      - '.github/workflows/go-race.yml'
+  pull_request:
+    paths:
+      - 'go/**'
+      - 'test/**'
+      - '.github/workflows/go-race.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  race:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go/go.mod
+      # The whole suite, not the concurrency tests alone: a test that
+      # begins to share a parser between goroutines is then covered the
+      # day it is written. `-count=1`, so a cached pass is never reported.
+      - name: Go suite under the race detector
+        run: cd go && go test -race -count=1 .

@@ -4,13 +4,14 @@
 //!
 //! The canonical TypeScript keeps anchors, pending anchors, pending
 //! tokens, tag handles, the stream accumulators and the flow-depth cache
-//! as closures over the plugin installation, and the Go port carries the
-//! same thirteen variables per instance. Neither can be done here:
+//! as closures over the plugin installation, thirteen variables reset on
+//! a parse's first lexer call. That cannot be done here:
 //! [`tabnas::Tabnas::parse`] takes `&self` and the instance is
 //! `Send + Sync`, so anything written during a parse has to belong to
 //! that parse. Every one of those variables lives in `Context::u`
 //! instead, under a `yaml` prefix, and is read and written through the
-//! accessors below.
+//! accessors below. The Go port keeps them in its context's bag too, as
+//! one struct (`go/state.go`).
 //!
 //! The keys are strings and the values are engine [`Value`]s, which is
 //! what the bag holds. A container is behind an `Arc`, so reading one is
