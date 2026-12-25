@@ -85,8 +85,6 @@ type flowScanState struct {
 	inSingleQuote bool
 }
 
-// reset clears flow scan state at the start of a new parse.
-
 // advanceCol moves the lex point over the first n BYTES of fwd.
 //
 // SI is a byte offset and CI is a COLUMN, and a column counts characters.
@@ -114,14 +112,6 @@ func advanceCol(pnt *tabnas.Point, fwd fwdText, n int) {
 func advanceColText(pnt *tabnas.Point, text string) {
 	pnt.SI += len(text)
 	pnt.CI += utf8.RuneCountInString(text)
-}
-
-func (s *flowScanState) reset() {
-	s.depth = 0
-	s.pos = 0
-	s.upTo = 0
-	s.inDoubleQuote = false
-	s.inSingleQuote = false
 }
 
 // advance scans the source forward from the cached position to target, a
@@ -655,8 +645,10 @@ func dqHexAt(text string, at, width, end int) int {
 // defaultParser is a lazily-created instance reused by Parse, so repeated
 // calls don't rebuild the engine and grammar each time (building the YAML
 // grammar dominates a parse — see perf_test.go). Parsing builds a fresh
-// context per call and only reads instance state, so the shared instance
-// is safe for concurrent use. Mirrors @tabnas/json's Parse.
+// context per call, which holds what the plugin keeps for the parse
+// (yamlParse, state.go), and only reads instance state, so the shared
+// instance is safe for concurrent use (concurrency_test.go). Mirrors
+// @tabnas/json's Parse.
 var (
 	defaultOnce   sync.Once
 	defaultParser *tabnas.Tabnas
@@ -1666,9 +1658,9 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 	// Install once per instance: a second Use(Yaml) on the same instance,
 	// or the plugin listed twice (which Derive then re-runs twice), returns
 	// here. Without it the grammar alternates and the val/map/stream state
-	// handlers would be registered again over a second set of per-parse
-	// state. SetOptions does not re-run plugins, and Derive re-runs them on
-	// the child before it copies decorations, so a derived instance
+	// handlers would be registered again, and each would run twice over a
+	// parse's state. SetOptions does not re-run plugins, and Derive re-runs
+	// them on the child before it copies decorations, so a derived instance
 	// installs its own.
 	if j.Decoration("yaml-installed") == true {
 		return nil
@@ -1720,59 +1712,28 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 
 	KEY := []tabnas.Tin{TX, NR, ST, VL}
 
-	// Shared state for the plugin instance.
-	anchors := make(map[string]any)
-	var pendingAnchors []anchorInfo
-	// Every anchor name the lexer has passed, so an alias can be checked
-	// against YAML's rule that its anchor occurs before it. The anchors map
-	// cannot answer that: a value is recorded only when its node closes, so
-	// `&a [*a]` names an anchor that occurs before it but is not recorded yet.
-	declaredAnchors := make(map[string]bool)
-	// The anchors whose node is open: claimed by a val that has not closed
-	// yet, each with how many such vals hold it. An alias to one of them is
-	// inside the node it names (`&a [*a]`), and names a node that would
-	// hold itself. The anchors map records a node only when it closes, so
-	// the alias once read as nothing, a null where the document has a value.
-	openAnchors := make(map[string]int)
-	pendingExplicitCL := false
-	var pendingTokens []*tabnas.Token
-	tagHandles := make(map[string]string)
-	// Flag to tell the number matcher to skip, so TextCheck handles the value.
-	skipNumberMatch := false
-	// Incremental flow-context cache shared between yamlMatcher and handlePlainScalar.
-	flowState := &flowScanState{}
-	// Stream-rule per-parse accumulators.
-	var streamDocs []any
-	var streamMeta []*DocMeta
-	var streamCurMeta *DocMeta
-	// The mapping nodes whose `<<` key was quoted, which is then an
-	// ordinary key and not the merge key (mirrors literalMergeKey in
-	// src/yaml.ts).
-	literalMergeKey := make(map[*tabnas.OrderedMap]bool)
-
 	cfg := j.Config()
 
-	// The source as the matcher and the text check read it, through the
-	// lexer's window in a parse from a reader (source.go).
-	ys := &yamlSource{}
-	// The state a cut begins with, kept so that a cut the engine makes
-	// again over a wider window begins from it again (yamlSource.begin).
-	var cutPending, cutTokens = 0, []*tabnas.Token(nil)
-	var cutExplicitCL, cutSkipNumber bool
-	var cutFlow flowScanState
-	ys.saveHook = func() {
-		cutPending = len(pendingAnchors)
-		cutTokens = pendingTokens
-		cutExplicitCL = pendingExplicitCL
-		cutSkipNumber = skipNumberMatch
-		cutFlow = *flowState
-	}
-	ys.restoreHook = func() {
-		pendingAnchors = pendingAnchors[:cutPending]
-		pendingTokens = cutTokens
-		pendingExplicitCL = cutExplicitCL
-		skipNumberMatch = cutSkipNumber
-		*flowState = cutFlow
+	// What a parse works with is the parse's own, kept in its context
+	// (yamlParse, state.go): nothing here is written once the plugin is
+	// installed, so the parses of one parser do not meet.
+	//
+	// stateOf is the state of the parse lex is the lexer of. A lexer
+	// driven by hand (tabnas.NewLex) is no parse's and has no context to
+	// keep one in: bare is the state of the one such lexer that asked
+	// last, made new when another asks, which is how every lexer's state
+	// was once kept. Lexers driven by hand on one parser are driven one at
+	// a time; a parse never reads bare.
+	var bare *yamlParse
+	stateOf := func(lex *tabnas.Lex) *yamlParse {
+		if lex.Ctx != nil {
+			return parseOf(lex.Ctx)
+		}
+		if bare == nil || bare.lex != lex {
+			bare = newYamlParse()
+			bare.lex = lex
+		}
+		return bare
 	}
 
 	// ===== TextCheck: handles block scalars, !!tags, and plain scalars =====
@@ -1782,17 +1743,18 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 	// A token this check cut: the cursor past it is placed by its offset,
 	// since the engine may cut the next token itself (the source's end)
 	// without coming back through the matcher.
-	var textCheckCut func(lex *tabnas.Lex) *tabnas.LexCheckResult
+	var textCheckCut func(lex *tabnas.Lex, st *yamlParse) *tabnas.LexCheckResult
 	textCheck := func(lex *tabnas.Lex) *tabnas.LexCheckResult {
-		r := textCheckCut(lex)
+		st := stateOf(lex)
+		r := textCheckCut(lex, st)
 		if r != nil && r.Token != nil {
-			ys.place(lex.Cursor())
+			st.ys.place(lex.Cursor())
 		}
 		return r
 	}
-	textCheckCut = func(lex *tabnas.Lex) *tabnas.LexCheckResult {
+	textCheckCut = func(lex *tabnas.Lex, st *yamlParse) *tabnas.LexCheckResult {
 		pnt := lex.Cursor()
-		fwd := ys.fwd()
+		fwd := st.ys.fwd()
 		if !fwd.has(0) {
 			return nil
 		}
@@ -1800,7 +1762,7 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 
 		// Block scalar: | or >
 		if ch == '|' || ch == '>' {
-			if r := handleBlockScalar(lex, pnt, ys, fwd, ch); r != nil {
+			if r := handleBlockScalar(lex, pnt, st.ys, fwd, ch); r != nil {
 				return r
 			}
 			// handleBlockScalar returns nil when the indicator is followed by
@@ -1809,12 +1771,12 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 			// falls through to plain-scalar handling, yielding {"a":"> x"}.
 			// Go must fall through too, or it rejects what TS accepts
 			// (yaml-test-suite S4GJ).
-			return handlePlainScalar(lex, pnt, ys, fwd, flowState, core)
+			return handlePlainScalar(lex, pnt, st.ys, fwd, st.flowState, core)
 		}
 
 		// !!type tags in text check context
 		if ch == '!' && fwd.has(1) && fwd.b(1) == '!' {
-			return handleTagInTextCheck(lex, pnt, fwd, tagHandles)
+			return handleTagInTextCheck(lex, pnt, fwd, st.tagHandles)
 		}
 
 		// Skip special chars that should be handled by other matchers.
@@ -1830,52 +1792,26 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 		}
 
 		// Plain scalar — scan to end of line, handling multiline continuation.
-		return handlePlainScalar(lex, pnt, ys, fwd, flowState, core)
+		return handlePlainScalar(lex, pnt, st.ys, fwd, st.flowState, core)
 	}
 
 	// ===== Custom YAML matcher (priority 500000 — before fixed tokens) =====
-	// Set when a parse's source holds nothing to read: the end is every
-	// token after the one null it reads as.
-	blankSource := false
-
-	var yamlMatch func(lex *tabnas.Lex) *tabnas.Token
+	var yamlMatch func(lex *tabnas.Lex, st *yamlParse) *tabnas.Token
 	yamlMatcher := func(lex *tabnas.Lex, _ *tabnas.Rule) *tabnas.Token {
-		// First call of a new parse: reset per-parse state. Mirrors the TS
-		// first-call setup. A parse has a lexer of its own, so the lexer
-		// tells one parse from the next, as the canonical port's WeakSet of
-		// lexers does; the source cannot, since a parse from a reader shows
-		// it a window at a time. The source is no longer mutated —
-		// directives, --- / ... markers, and explicit keys flow through as
+		// First call of a new parse: the source begins. The canonical
+		// port's first-call setup also clears the state the last parse
+		// left, which it tells apart by its lexer (a WeakSet of lexers);
+		// here the state is the parse's own, new with it, and there is
+		// nothing to clear. The source is no longer mutated — directives,
+		// --- / ... markers, and explicit keys flow through as
 		// #DR / #DS / #DE / #QM tokens.
-		first := lex != ys.lex
+		st := stateOf(lex)
+		first := !st.begun
 		if first {
-			for k := range anchors {
-				delete(anchors, k)
-			}
-			pendingAnchors = pendingAnchors[:0]
-			for k := range declaredAnchors {
-				delete(declaredAnchors, k)
-			}
-			for k := range openAnchors {
-				delete(openAnchors, k)
-			}
-			pendingExplicitCL = false
-			skipNumberMatch = false
-			pendingTokens = pendingTokens[:0]
-			for k := range tagHandles {
-				delete(tagHandles, k)
-			}
-			flowState.reset()
-			streamDocs = nil
-			streamMeta = nil
-			streamCurMeta = nil
-			for k := range literalMergeKey {
-				delete(literalMergeKey, k)
-			}
-			blankSource = false
-			ys.reset(lex)
+			st.begun = true
+			st.ys.reset(lex)
 		}
-		ys.begin(lex, flowState)
+		st.ys.begin(lex, st.flowState)
 
 		// Empty / whitespace-only / comments-only source: emit one #VL
 		// null so the parser yields nil rather than a parse error. As
@@ -1883,23 +1819,23 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 		// JavaScript's: a source of one byte-order mark is empty here, and
 		// one of a next-line character is a scalar. The source has been
 		// read to its end when it is so.
-		if first && ys.blank() {
+		if first && st.ys.blank() {
 			pnt := lex.Cursor()
 			pnt.Len = 0
 			tkn := lex.Token("#VL", VL, nil, "")
 			pnt.SI = 0
 			// From a reader the cursor's length is the window's again
 			// after the cut, so the end the engine would give is given here.
-			blankSource = lex.Windowed()
+			st.blankSource = lex.Windowed()
 			return tkn
 		}
-		if blankSource {
+		if st.blankSource {
 			return lex.Token("#ZZ", ZZ, tabnas.Undefined, "")
 		}
 
-		tkn := yamlMatch(lex)
+		tkn := yamlMatch(lex, st)
 		if tkn == nil {
-			ys.noteComment()
+			st.ys.noteComment()
 		}
 		if tkn == nil && lex.Windowed() {
 			// The engine's matchers take the cursor next, and the text
@@ -1911,9 +1847,9 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 			// window then holds what each matcher of the cut reads.
 			pnt := lex.Cursor()
 			si, ri, ci := pnt.SI, pnt.RI, pnt.CI
-			ys.dry = true
+			st.ys.dry = true
 			textCheck(lex)
-			ys.dry = false
+			st.ys.dry = false
 			pnt.SI, pnt.RI, pnt.CI = si, ri, ci
 		}
 		// What this call stepped over without a token of its own (an
@@ -1921,11 +1857,11 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 		// takes it now; and the cursor past the token is placed by its
 		// offset, for a token the engine cuts next without coming back
 		// here (the source's end).
-		ys.place(lex.Cursor())
+		st.ys.place(lex.Cursor())
 		return tkn
 	}
 
-	yamlMatch = func(lex *tabnas.Lex) *tabnas.Token {
+	yamlMatch = func(lex *tabnas.Lex, st *yamlParse) *tabnas.Token {
 		pnt := lex.Cursor()
 
 		// A byte order mark opening the stream is not content: step over
@@ -1933,7 +1869,7 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 		// treat the offset after it as a line start. Every cut made at the
 		// source's start steps over it, one the engine makes again over a
 		// wider window among them.
-		if ys.pos() == 0 && ys.bomAtStart() {
+		if st.ys.pos() == 0 && st.ys.bomAtStart() {
 			pnt.SI += len(bomText)
 		}
 
@@ -1950,17 +1886,17 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 		// refused. Inside a flow collection the end is left to them: a
 		// collection the source ends before closing stays refused.
 		passEnd := func() *tabnas.Token {
-			ys.place(pnt)
-			if pnt.SI != beganAt && !ys.has(ys.pos()) {
-				flowState.advance(ys, ys.pos())
-				if flowState.depth == 0 {
+			st.ys.place(pnt)
+			if pnt.SI != beganAt && !st.ys.has(st.ys.pos()) {
+				st.flowState.advance(st.ys, st.ys.pos())
+				if st.flowState.depth == 0 {
 					return lex.Token("#ZZ", ZZ, tabnas.Undefined, "")
 				}
 			}
 			return nil
 		}
 
-		if !ys.has(ys.pos()) {
+		if !st.ys.has(st.ys.pos()) {
 			return nil
 		}
 
@@ -1968,31 +1904,31 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 		// in an earlier cut and kept at its source position: it is handed
 		// over as a copy in this cut's frame, which the engine adds the
 		// window's start to.
-		if len(pendingTokens) > 0 {
-			tkn := *pendingTokens[0]
-			pendingTokens = pendingTokens[1:]
-			tkn.SI -= ys.base
+		if len(st.pendingTokens) > 0 {
+			tkn := *st.pendingTokens[0]
+			st.pendingTokens = st.pendingTokens[1:]
+			tkn.SI -= st.ys.base
 			return &tkn
 		}
 
-		fwd := ys.fwd()
+		fwd := st.ys.fwd()
 		if !fwd.has(0) {
 			return nil
 		}
 
 		// Process YAML features in a loop to handle chaining.
 		for {
-			if !ys.has(ys.pos()) {
+			if !st.ys.has(st.ys.pos()) {
 				return passEnd()
 			}
-			fwd = ys.fwd()
+			fwd = st.ys.fwd()
 			if !fwd.has(0) {
 				return passEnd()
 			}
 
 			// The cursor's row and column are its offset's, here where
 			// every token of this pass is cut.
-			ys.place(pnt)
+			st.ys.place(pnt)
 
 			// Skip blank lines that contain only tabs (and maybe spaces).
 			// YAML treats these as blank lines, but jsonic errors on bare
@@ -2015,7 +1951,7 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 					// for the indent token: `seq:` then a tab, with its
 					// entries on the next line, once lost the token.
 					skip := k
-					if atLineStart(ys, ys.pos()) {
+					if atLineStart(st.ys, st.ys.pos()) {
 						if fwd.b(k) == '\r' && fwd.b(k+1) == '\n' {
 							skip = k + 2
 						} else if fwd.has(k) {
@@ -2028,7 +1964,7 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 				// A tab in the leading blanks of a document's first line,
 				// before block structure: the line break handler below
 				// refuses it on every later line.
-				if tab && atLineStart(ys, ys.pos()) && blockStartAt(ys, ys.pos()+k) {
+				if tab && atLineStart(st.ys, st.ys.pos()) && blockStartAt(st.ys, st.ys.pos()+k) {
 					tkn := lex.Bad("yaml_tab_indent")
 					tkn.Src = fwd.sub(0, k)
 					return tkn
@@ -2037,8 +1973,8 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 
 			// Emit pending explicit CL token, before the !!type handlers so
 			// the CL token appears before the value token.
-			if pendingExplicitCL {
-				pendingExplicitCL = false
+			if st.pendingExplicitCL {
+				st.pendingExplicitCL = false
 				tkn := lex.Token("#CL", CL, 1, ": ")
 				return tkn
 			}
@@ -2063,7 +1999,7 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 				// an anchor that does not previously occur in the document."
 				// Checked here, as a key or as a value, because an alias read
 				// as nothing hides a mistyped name.
-				if !declaredAnchors[aliasName] {
+				if !st.declaredAnchors[aliasName] {
 					tkn := lex.Bad("yaml_undefined_alias")
 					tkn.Src = fwd.sub(0, nameEnd)
 					return tkn
@@ -2078,12 +2014,12 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 				isKey := fwd.has(afterAlias) && fwd.b(afterAlias) == ':' &&
 					(!fwd.has(afterAlias+1) || fwd.b(afterAlias+1) == ' ' || fwd.b(afterAlias+1) == '\t' ||
 						fwd.b(afterAlias+1) == '\n' || fwd.b(afterAlias+1) == '\r')
-				if val, ok := anchors[aliasName]; isKey && ok && !tabnas.IsUndefined(val) {
+				if val, ok := st.anchors[aliasName]; isKey && ok && !tabnas.IsUndefined(val) {
 					tkn := lex.Token("#TX", TX, jsString(val), fwd.sub(0, nameEnd))
 					advanceCol(pnt, fwd, nameEnd)
 					return tkn
 				}
-				if val, ok := anchors[aliasName]; ok {
+				if val, ok := st.anchors[aliasName]; ok {
 					var tkn *tabnas.Token
 					switch v := val.(type) {
 					case string:
@@ -2194,20 +2130,20 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 						}
 					}
 					if scalarVal != nil {
-						ys.record(anchors, anchorName, scalarVal)
+						st.ys.record(st.anchors, anchorName, scalarVal)
 					}
 				}
 
-				pendingAnchors = append(pendingAnchors, anchorInfo{name: anchorName, inline: anchorInline})
-				ys.declare(declaredAnchors, anchorName)
+				st.pendingAnchors = append(st.pendingAnchors, anchorInfo{name: anchorName, inline: anchorInline})
+				st.ys.declare(st.declaredAnchors, anchorName)
 
 				// Check whether the anchor is the first content on its line
 				// (only whitespace precedes it), and record that indent.
 				// Mirrors src/yaml.ts:1121-1135.
 				lineStandalone := true
 				anchorIndent := 0
-				for bi := ys.pos() - 1; bi >= 0 && ys.b(bi) != '\n' && ys.b(bi) != '\r'; bi-- {
-					if ys.b(bi) != ' ' && ys.b(bi) != '\t' {
+				for bi := st.ys.pos() - 1; bi >= 0 && st.ys.b(bi) != '\n' && st.ys.b(bi) != '\r'; bi-- {
+					if st.ys.b(bi) != ' ' && st.ys.b(bi) != '\t' {
 						lineStandalone = false
 						break
 					}
@@ -2233,21 +2169,21 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 				// content and its indent >= the anchor's indent, otherwise let
 				// the normal indent handler manage the transition.
 				// Mirrors src/yaml.ts:1187-1205.
-				if lineStandalone && ys.rhas(pnt.SI) &&
-					(ys.rb(pnt.SI) == '\r' || ys.rb(pnt.SI) == '\n') {
+				if lineStandalone && st.ys.rhas(pnt.SI) &&
+					(st.ys.rb(pnt.SI) == '\r' || st.ys.rb(pnt.SI) == '\n') {
 					nl := pnt.SI
-					if ys.rb(nl) == '\r' {
+					if st.ys.rb(nl) == '\r' {
 						nl++
 					}
-					if ys.rhas(nl) && ys.rb(nl) == '\n' {
+					if st.ys.rhas(nl) && st.ys.rb(nl) == '\n' {
 						nl++
 					}
 					spaces := 0
-					for ys.rhas(nl+spaces) && ys.rb(nl+spaces) == ' ' {
+					for st.ys.rhas(nl+spaces) && st.ys.rb(nl+spaces) == ' ' {
 						spaces++
 					}
-					if ys.rhas(nl + spaces) {
-						nextCh := ys.rb(nl + spaces)
+					if st.ys.rhas(nl + spaces) {
+						nextCh := st.ys.rb(nl + spaces)
 						if nextCh != '\n' && nextCh != '\r' && spaces >= anchorIndent {
 							pnt.SI = nl + spaces
 							pnt.CI = spaces
@@ -2283,12 +2219,12 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 				}
 				advanceCol(pnt, fwd, tagEnd)
 				// If tag is standalone, consume newline + spaces.
-				if ys.rhas(pnt.SI) && (ys.rb(pnt.SI) == '\n' || ys.rb(pnt.SI) == '\r') {
+				if st.ys.rhas(pnt.SI) && (st.ys.rb(pnt.SI) == '\n' || st.ys.rb(pnt.SI) == '\r') {
 					tagStandalone := true
 					tagLineIndent := 0
-					tbi := ys.pos() - tagEnd - 1
-					for tbi >= 0 && ys.b(tbi) != '\n' && ys.b(tbi) != '\r' {
-						if ys.b(tbi) != ' ' && ys.b(tbi) != '\t' {
+					tbi := st.ys.pos() - tagEnd - 1
+					for tbi >= 0 && st.ys.b(tbi) != '\n' && st.ys.b(tbi) != '\r' {
+						if st.ys.b(tbi) != ' ' && st.ys.b(tbi) != '\t' {
 							tagStandalone = false
 							break
 						}
@@ -2298,14 +2234,14 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 					_ = tagLineIndent
 					if tagStandalone {
 						nl := pnt.SI
-						if ys.rhas(nl) && ys.rb(nl) == '\r' {
+						if st.ys.rhas(nl) && st.ys.rb(nl) == '\r' {
 							nl++
 						}
-						if ys.rhas(nl) && ys.rb(nl) == '\n' {
+						if st.ys.rhas(nl) && st.ys.rb(nl) == '\n' {
 							nl++
 						}
 						spaces := 0
-						for ys.rhas(nl+spaces) && ys.rb(nl+spaces) == ' ' {
+						for st.ys.rhas(nl+spaces) && st.ys.rb(nl+spaces) == ' ' {
 							spaces++
 						}
 						pnt.SI = nl + spaces
@@ -2328,10 +2264,10 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 				}
 				// If standalone, consume newline.
 				tagIndent := 0
-				tbi := ys.pos() - 1
+				tbi := st.ys.pos() - 1
 				standalone := true
-				for tbi >= 0 && ys.b(tbi) != '\n' && ys.b(tbi) != '\r' {
-					if ys.b(tbi) != ' ' && ys.b(tbi) != '\t' {
+				for tbi >= 0 && st.ys.b(tbi) != '\n' && st.ys.b(tbi) != '\r' {
+					if st.ys.b(tbi) != ' ' && st.ys.b(tbi) != '\t' {
 						standalone = false
 						break
 					}
@@ -2365,7 +2301,7 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 			// !!type tags (!!str, !!int, !!float, !!bool, !!null).
 			if fwd.b(0) == '!' && fwd.has(1) && fwd.b(1) == '!' {
 				preSI := pnt.SI
-				if tkn := handleTypeTag(lex, pnt, ys, fwd, tagHandles, &pendingAnchors, declaredAnchors, anchors, flowState, TX, NR, VL, ST); tkn != nil {
+				if tkn := handleTypeTag(lex, pnt, st.ys, fwd, st.tagHandles, &st.pendingAnchors, st.declaredAnchors, st.anchors, st.flowState, TX, NR, VL, ST); tkn != nil {
 					return tkn
 				}
 				// Tag followed by a newline was consumed with no token —
@@ -2382,8 +2318,8 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 			// alts handle the marker. Block-context `?` falls through to
 			// the heavyweight handleExplicitKey below.
 			if fwd.b(0) == '?' && fwd.has(1) && (fwd.b(1) == ' ' || fwd.b(1) == '\t') {
-				flowState.advance(ys, ys.pos())
-				if flowState.depth > 0 {
+				st.flowState.advance(st.ys, st.ys.pos())
+				if st.flowState.depth > 0 {
 					tkn := lex.Token("#QM", QM, tabnas.Undefined, "?")
 					pnt.SI++
 					pnt.CI++
@@ -2394,18 +2330,18 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 			// Explicit key: ? key (block context)
 			if fwd.b(0) == '?' && (!fwd.has(1) || fwd.b(1) == ' ' || fwd.b(1) == '\t' ||
 				fwd.b(1) == '\n' || fwd.b(1) == '\r') {
-				return handleExplicitKey(lex, pnt, ys, fwd, &pendingExplicitCL, &pendingTokens, TX, CL, VL, IN)
+				return handleExplicitKey(lex, pnt, st.ys, fwd, &st.pendingExplicitCL, &st.pendingTokens, TX, CL, VL, IN)
 			}
 
 			// Document markers: --- → #DS, ... → #DE.
 			// Only at column 0 (start of line or start of source).
-			if isDocMarker(fwd, 0) && atLineStart(ys, ys.pos()) {
+			if isDocMarker(fwd, 0) && atLineStart(st.ys, st.ys.pos()) {
 				return handleDocMarker(lex, pnt, fwd, DS, DE)
 			}
 
 			// Directive line at column 0: emit #DR token. The stream rule
 			// applies %TAG handles via the @apply-directive action.
-			if fwd.b(0) == '%' && atLineStart(ys, ys.pos()) {
+			if fwd.b(0) == '%' && atLineStart(st.ys, st.ys.pos()) {
 				pos := 0
 				for fwd.has(pos) && fwd.b(pos) != '\n' && fwd.b(pos) != '\r' {
 					pos++
@@ -2455,10 +2391,10 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 			}
 			if (fwd.b(numLead) >= '0' && fwd.b(numLead) <= '9') ||
 				(fwd.b(numLead) == '.' && fwd.b(numLead+1) >= '0' && fwd.b(numLead+1) <= '9') {
-				if tkn := handleNumericColon(lex, pnt, ys, fwd, TX, &skipNumberMatch, flowState, core); tkn != nil {
+				if tkn := handleNumericColon(lex, pnt, st.ys, fwd, TX, &st.skipNumberMatch, st.flowState, core); tkn != nil {
 					return tkn
 				}
-				if skipNumberMatch {
+				if st.skipNumberMatch {
 					return passEnd()
 				}
 			}
@@ -2487,7 +2423,7 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 				// closing quote: the last byte before the colon that is
 				// neither, which the source keeps as the text goes by
 				// (yamlSource.quoteBefore), however far back it is.
-				isFlowColon = ys.quoteBefore(ys.pos())
+				isFlowColon = st.ys.quoteBefore(st.ys.pos())
 			}
 			if fwd.b(0) == ':' && (!fwd.has(1) || fwd.b(1) == ' ' || fwd.b(1) == '\t' ||
 				fwd.b(1) == '\n' || fwd.b(1) == '\r' || isFlowColon) {
@@ -2506,8 +2442,8 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 			// Newline handling — YAML indentation is significant.
 			if fwd.b(0) == '\n' || fwd.b(0) == '\r' {
 				// Check if we're inside a flow collection (incremental scan).
-				flowState.advance(ys, ys.pos())
-				if flowState.depth > 0 {
+				st.flowState.advance(st.ys, st.ys.pos())
+				if st.flowState.depth > 0 {
 					// Inside flow collection — consume whitespace.
 					// Bump RI for each consumed newline so error positions stay accurate.
 					pos := 0
@@ -2613,10 +2549,10 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 						}
 						// A tab in the line's indentation, before block
 						// structure (`a:` then a tab and `b: 1`).
-						if blockStartAt(ys, ys.pos()+tp) {
+						if blockStartAt(st.ys, st.ys.pos()+tp) {
 							tsrc := fwd.sub(pos, tp)
 							pnt.SI += pos
-							ys.place(pnt)
+							st.ys.place(pnt)
 							tkn := lex.Bad("yaml_tab_indent")
 							tkn.Src = tsrc
 							return tkn
@@ -2635,8 +2571,8 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 						}
 						if !fwd.has(afterAnchor) || fwd.b(afterAnchor) == '\n' ||
 							fwd.b(afterAnchor) == '\r' || fwd.b(afterAnchor) == '#' {
-							pendingAnchors = append(pendingAnchors, anchorInfo{name: fwd.sub(pos+1, ae), inline: false})
-							ys.declare(declaredAnchors, fwd.sub(pos+1, ae))
+							st.pendingAnchors = append(st.pendingAnchors, anchorInfo{name: fwd.sub(pos+1, ae), inline: false})
+							st.ys.declare(st.declaredAnchors, fwd.sub(pos+1, ae))
 							for fwd.has(afterAnchor) && fwd.b(afterAnchor) != '\n' && fwd.b(afterAnchor) != '\r' {
 								afterAnchor++
 							}
@@ -2649,7 +2585,7 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 				// Consumed everything — emit ZZ.
 				if !fwd.has(pos) {
 					pnt.SI += pos
-					ys.place(pnt)
+					st.ys.place(pnt)
 					tkn := lex.Token("#ZZ", ZZ, tabnas.Undefined, "")
 					return tkn
 				}
@@ -2696,8 +2632,8 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 	// Skip number matching when the yamlMatcher detected trailing text
 	// after a digit-starting value (e.g. "64 characters, hexadecimal.").
 	numberCheck := func(lex *tabnas.Lex) *tabnas.LexCheckResult {
-		if skipNumberMatch {
-			skipNumberMatch = false
+		if st := stateOf(lex); st.skipNumberMatch {
+			st.skipNumberMatch = false
 			return &tabnas.LexCheckResult{Done: true}
 		}
 		return nil
@@ -2757,8 +2693,7 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 	cfg.SortFixedTokens()
 
 	// ===== Grammar rules =====
-	configureGrammarRules(j, IN, EL, KEY, CL, ZZ, CA, CS, CB, TX, ST, VL, NR, QM,
-		anchors, &pendingAnchors, literalMergeKey, ys, &openAnchors)
+	configureGrammarRules(j, IN, EL, KEY, CL, ZZ, CA, CS, CB, TX, ST, VL, NR, QM)
 
 	// ===== Stream rule: top-level YAML document collector =====
 	// Replaces `val` as the parser's start rule. Consumes #DS / #DE / #DR
@@ -2768,40 +2703,42 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 	//   - 1 doc                  → the single value
 	//   - >1 docs                → []any
 	// When wantMeta is true, the final result is wrapped as *MetaResult.
-	ensureCurMeta := func() {
-		if streamCurMeta == nil {
-			streamCurMeta = &DocMeta{Directives: []string{}}
+	ensureCurMeta := func(st *yamlParse) {
+		if st.streamCurMeta == nil {
+			st.streamCurMeta = &DocMeta{Directives: []string{}}
 		}
 	}
-	flushCurMeta := func(ended bool) {
-		ensureCurMeta()
+	flushCurMeta := func(st *yamlParse, ended bool) {
+		ensureCurMeta(st)
 		if ended {
-			streamCurMeta.Ended = true
+			st.streamCurMeta.Ended = true
 		}
-		streamMeta = append(streamMeta, streamCurMeta)
-		streamCurMeta = nil
+		st.streamMeta = append(st.streamMeta, st.streamCurMeta)
+		st.streamCurMeta = nil
 	}
 	// The document is read through childNode: a top-level implicit list
 	// (`"a" "b"`) rotates the pushed `val` into a `list`, which hands the
 	// val every element when it closes.
-	pushChildDoc := func(r *tabnas.Rule) {
+	pushChildDoc := func(st *yamlParse, r *tabnas.Rule) {
 		if node := childNode(r); !tabnas.IsUndefined(node) {
-			streamDocs = append(streamDocs, node)
+			st.streamDocs = append(st.streamDocs, node)
 		} else {
-			streamDocs = append(streamDocs, nil)
+			st.streamDocs = append(st.streamDocs, nil)
 		}
 	}
-	accumChildDoc := func(r *tabnas.Rule, _ *tabnas.Context) {
-		pushChildDoc(r)
+	accumChildDoc := func(r *tabnas.Rule, ctx *tabnas.Context) {
+		st := parseOf(ctx)
+		pushChildDoc(st, r)
 		// The matched close-phase token tells us if this doc ended with `...`.
 		ended := r.C0 != nil && r.C0.Tin == DE
-		flushCurMeta(ended)
+		flushCurMeta(st, ended)
 	}
 	finalizeStream := func(r *tabnas.Rule, ctx *tabnas.Context) {
+		st := parseOf(ctx)
 		if node := childNode(r); !tabnas.IsUndefined(node) {
-			streamDocs = append(streamDocs, node)
-			flushCurMeta(false)
-		} else if streamCurMeta != nil {
+			st.streamDocs = append(st.streamDocs, node)
+			flushCurMeta(st, false)
+		} else if st.streamCurMeta != nil {
 			// The final document was explicitly opened (a `---` / `%TAG`
 			// directive started a doc, recorded in streamCurMeta) but its
 			// value coalesced to undefined — a bare `---` at end-of-stream,
@@ -2811,28 +2748,28 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 			// forces a null for the non-final empty docs.
 			// Without an open doc (empty or comment-only source) streamCurMeta
 			// stays nil and the stream correctly finalizes to nil/undefined.
-			streamDocs = append(streamDocs, nil)
-			flushCurMeta(false)
+			st.streamDocs = append(st.streamDocs, nil)
+			flushCurMeta(st, false)
 		}
 		var content any
-		switch len(streamDocs) {
+		switch len(st.streamDocs) {
 		case 0:
 			content = nil
 		case 1:
-			content = streamDocs[0]
+			content = st.streamDocs[0]
 		default:
-			content = append([]any(nil), streamDocs...)
+			content = append([]any(nil), st.streamDocs...)
 		}
 		var result any = content
 		if wantMeta {
 			var meta any
-			switch len(streamMeta) {
+			switch len(st.streamMeta) {
 			case 0:
 				meta = nil
 			case 1:
-				meta = streamMeta[0]
+				meta = st.streamMeta[0]
 			default:
-				meta = append([]*DocMeta(nil), streamMeta...)
+				meta = append([]*DocMeta(nil), st.streamMeta...)
 			}
 			result = &MetaResult{Meta: meta, Content: content}
 		}
@@ -2842,12 +2779,14 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 		if ctx.Root != nil {
 			ctx.Root.Node = result
 		}
-		// Reset for any subsequent parse on the same plugin instance.
-		streamDocs = nil
-		streamMeta = nil
-		streamCurMeta = nil
+		// The stream has given its result: what it gathered is let go, as
+		// the canonical port clears it here.
+		st.streamDocs = nil
+		st.streamMeta = nil
+		st.streamCurMeta = nil
 	}
-	applyDirective := func(r *tabnas.Rule, _ *tabnas.Context) {
+	applyDirective := func(r *tabnas.Rule, ctx *tabnas.Context) {
+		st := parseOf(ctx)
 		src := r.O0.Src
 		if src == "" {
 			if s, ok := r.O0.Val.(string); ok {
@@ -2855,14 +2794,15 @@ func Yaml(j *tabnas.Tabnas, opts map[string]any) error {
 			}
 		}
 		if m := yamlTagDirectiveRe.FindStringSubmatch(src); m != nil {
-			tagHandles[m[1]] = m[2]
+			st.tagHandles[m[1]] = m[2]
 		}
-		ensureCurMeta()
-		streamCurMeta.Directives = append(streamCurMeta.Directives, src)
+		ensureCurMeta(st)
+		st.streamCurMeta.Directives = append(st.streamCurMeta.Directives, src)
 	}
-	markExplicit := func(_ *tabnas.Rule, _ *tabnas.Context) {
-		ensureCurMeta()
-		streamCurMeta.Explicit = true
+	markExplicit := func(_ *tabnas.Rule, ctx *tabnas.Context) {
+		st := parseOf(ctx)
+		ensureCurMeta(st)
+		st.streamCurMeta.Explicit = true
 	}
 
 	j.Rule("stream", func(rs *tabnas.RuleSpec, _ *tabnas.Parser) {
@@ -4906,13 +4846,11 @@ const grammarText = `
 // --- END EMBEDDED yaml-grammar.jsonic ---
 
 // configureGrammarRules installs the YAML grammar (alts from the declarative
-// yaml-grammar.jsonic file) and wires state handlers (bo/ao/bc/ac) that need
-// closure access to per-parse state.
+// yaml-grammar.jsonic file) and wires the state handlers (bo/ao/bc/ac),
+// which are code because they work with the parse's state: each takes it
+// from the context it is handed (parseOf).
 func configureGrammarRules(j *tabnas.Tabnas, IN, EL tabnas.Tin, KEY []tabnas.Tin,
-	CL, ZZ, CA, CS, CB, TX, ST, VL, NR, QM tabnas.Tin,
-	anchors map[string]any, pendingAnchors *[]anchorInfo,
-	literalMergeKey map[*tabnas.OrderedMap]bool, ys *yamlSource,
-	openAnchors *map[string]int) {
+	CL, ZZ, CA, CS, CB, TX, ST, VL, NR, QM tabnas.Tin) {
 
 	_ = IN
 	_ = EL
@@ -4936,7 +4874,7 @@ func configureGrammarRules(j *tabnas.Tabnas, IN, EL tabnas.Tin, KEY []tabnas.Tin
 			return false
 		}
 		name, ok := aliasMarker(tkn.Val)
-		if !ok || (*openAnchors)[name] <= 0 {
+		if !ok || parseOf(ctx).openAnchors[name] <= 0 {
 			return false
 		}
 		failAt(ctx, tkn, "yaml_recursive_alias")
@@ -5040,6 +4978,7 @@ func configureGrammarRules(j *tabnas.Tabnas, IN, EL tabnas.Tin, KEY []tabnas.Tin
 				// The line is read as the lexer holds it, with what the
 				// source keeps behind its window: the key is the token the
 				// lexer cut last but one, on the line the source keeps.
+				ys := parseOf(ctx).ys
 				ys.outside(ctx.Lex)
 				r.EnsureK()["yamlMapIn"] = entryColumn(ys, r.O0.SI)
 				return
@@ -5082,13 +5021,13 @@ func configureGrammarRules(j *tabnas.Tabnas, IN, EL tabnas.Tin, KEY []tabnas.Tin
 			if recursiveAlias(ctx, r.O0) {
 				return
 			}
-			r.EnsureU()["key"] = extractKey(r.O0, anchors)
+			r.EnsureU()["key"] = extractKey(r.O0, parseOf(ctx).anchors)
 		}),
 		"@implicit-null-pair": tabnas.AltAction(func(r *tabnas.Rule, ctx *tabnas.Context) {
 			if recursiveAlias(ctx, r.O0) {
 				return
 			}
-			key := extractKey(r.O0, anchors)
+			key := extractKey(r.O0, parseOf(ctx).anchors)
 			r.EnsureU()["key"] = key
 			storeMember(r, ctx, formatKey(key), nil)
 		}),
@@ -5096,13 +5035,13 @@ func configureGrammarRules(j *tabnas.Tabnas, IN, EL tabnas.Tin, KEY []tabnas.Tin
 			if recursiveAlias(ctx, r.O1) {
 				return
 			}
-			r.EnsureU()["key"] = extractKey(r.O1, anchors)
+			r.EnsureU()["key"] = extractKey(r.O1, parseOf(ctx).anchors)
 		}),
 		"@qm-implicit-null-pair": tabnas.AltAction(func(r *tabnas.Rule, ctx *tabnas.Context) {
 			if recursiveAlias(ctx, r.O1) {
 				return
 			}
-			key := extractKey(r.O1, anchors)
+			key := extractKey(r.O1, parseOf(ctx).anchors)
 			r.EnsureU()["key"] = key
 			storeMember(r, ctx, formatKey(key), nil)
 		}),
@@ -5126,7 +5065,7 @@ func configureGrammarRules(j *tabnas.Tabnas, IN, EL tabnas.Tin, KEY []tabnas.Tin
 		panic(fmt.Sprintf("yaml: failed to apply grammar: %v", err))
 	}
 
-	// ===== State handlers (bo/ao/bc/ac) — kept in code for closure capture =====
+	// ===== State handlers (bo/ao/bc/ac) — kept in code: they work with the parse's state =====
 
 	// val rule: claim pending anchors (ao), handle empty (bc), resolve
 	// aliases and record anchors (ac). jsonic's before-close takes a
@@ -5134,14 +5073,15 @@ func configureGrammarRules(j *tabnas.Tabnas, IN, EL tabnas.Tin, KEY []tabnas.Tin
 	// does.
 	j.Rule("val", func(rs *tabnas.RuleSpec, _ *tabnas.Parser) {
 		rs.AddAO(func(r *tabnas.Rule, ctx *tabnas.Context) {
-			if len(*pendingAnchors) > 0 {
-				anchorsCopy := make([]anchorInfo, len(*pendingAnchors))
-				copy(anchorsCopy, *pendingAnchors)
+			st := parseOf(ctx)
+			if len(st.pendingAnchors) > 0 {
+				anchorsCopy := make([]anchorInfo, len(st.pendingAnchors))
+				copy(anchorsCopy, st.pendingAnchors)
 				r.EnsureU()["yamlAnchors"] = anchorsCopy
 				r.EnsureU()["yamlAnchorOpenNode"] = r.Node
-				*pendingAnchors = (*pendingAnchors)[:0]
+				st.pendingAnchors = st.pendingAnchors[:0]
 				for _, anchor := range anchorsCopy {
-					(*openAnchors)[anchor.name]++
+					st.openAnchors[anchor.name]++
 				}
 				// The lists inside the anchored value are kept, behind a
 				// stream that empties them, until the anchor is recorded at
@@ -5156,9 +5096,10 @@ func configureGrammarRules(j *tabnas.Tabnas, IN, EL tabnas.Tin, KEY []tabnas.Tin
 			}
 		})
 		rs.AddAC(func(r *tabnas.Rule, ctx *tabnas.Context) {
+			st := parseOf(ctx)
 			if m, ok := r.Node.(map[string]any); ok {
 				if alias, ok := m["__yamlAlias"].(string); ok {
-					if (*openAnchors)[alias] > 0 {
+					if st.openAnchors[alias] > 0 {
 						// The alias's own token: this val's, or its indent
 						// child's when the alias stands on the line after
 						// its key.
@@ -5181,7 +5122,7 @@ func configureGrammarRules(j *tabnas.Tabnas, IN, EL tabnas.Tin, KEY []tabnas.Tin
 					// parse result, so `b: *nope` handed a caller
 					// `{"__yamlAlias":"nope"}`, a map the document does
 					// not contain and no other runtime produces.
-					val, exists := anchors[alias]
+					val, exists := st.anchors[alias]
 					switch v := val.(type) {
 					case *tabnas.OrderedMap, tabnas.OrderedMap, map[string]any, []any:
 						r.Node = deepCopy(v)
@@ -5215,15 +5156,15 @@ func configureGrammarRules(j *tabnas.Tabnas, IN, EL tabnas.Tin, KEY []tabnas.Tin
 						case *tabnas.OrderedMap, tabnas.OrderedMap, map[string]any, []any:
 							val = deepCopy(v)
 						}
-						anchors[anchor.name] = val
+						st.anchors[anchor.name] = val
 					}
 					// The node has closed: an alias after it names a
 					// finished node.
 					for _, anchor := range anchorsSlice {
-						if (*openAnchors)[anchor.name] > 1 {
-							(*openAnchors)[anchor.name]--
+						if st.openAnchors[anchor.name] > 1 {
+							st.openAnchors[anchor.name]--
 						} else {
-							delete(*openAnchors, anchor.name)
+							delete(st.openAnchors, anchor.name)
 						}
 					}
 				}
@@ -5371,7 +5312,7 @@ func configureGrammarRules(j *tabnas.Tabnas, IN, EL tabnas.Tin, KEY []tabnas.Tin
 				return
 			}
 			if om, ok := r.Node.(*tabnas.OrderedMap); ok {
-				literalMergeKey[om] = true
+				parseOf(ctx).literalMergeKey[om] = true
 			}
 		})
 		rs.AddAC(func(r *tabnas.Rule, ctx *tabnas.Context) {
@@ -5392,14 +5333,16 @@ func configureGrammarRules(j *tabnas.Tabnas, IN, EL tabnas.Tin, KEY []tabnas.Tin
 				// by -1, so any column is deeper). Read as 0, the second
 				// pair of `  a: 1` then `  b: 2` was a deeper indent with
 				// nothing to open, and the parse failed.
-				r.EnsureN()["in"] = firstKeyColumn(ys, ctx, TX, NR, ST, VL)
+				r.EnsureN()["in"] = firstKeyColumn(parseOf(ctx).ys, ctx, TX, NR, ST, VL)
 			}
 			r.EnsureK()["yamlIn"] = r.N["in"]
 		})
 		rs.AddAC(func(r *tabnas.Rule, ctx *tabnas.Context) {
-			if om, ok := r.Node.(*tabnas.OrderedMap); ok && literalMergeKey[om] {
-				delete(literalMergeKey, om)
-				return
+			if om, ok := r.Node.(*tabnas.OrderedMap); ok {
+				if merges := parseOf(ctx).literalMergeKey; merges[om] {
+					delete(merges, om)
+					return
+				}
 			}
 			// Each key a merge brings is named in the map's counters as
 			// `<<key`, whose value is the number of the source it came

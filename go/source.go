@@ -105,8 +105,8 @@ type yamlSource struct {
 	// What a cut changed of the anchors, newest last, so that a cut made
 	// again can take it back.
 	undo []undoEntry
-	// The state a cut began with, this type's own, and the plugin's,
-	// through the hooks the plugin sets.
+	// The state a cut began with, this type's own, and the rest of the
+	// parse's, through the hooks its state sets (yamlParse.saveCut).
 	snap        sourceSnap
 	saveHook    func()
 	restoreHook func()
@@ -140,9 +140,9 @@ type sourceSnap struct {
 // before it, each ended by one or two breaks (`\r\n`).
 const histBreaks = 8
 
-// reset begins a parse: the lexer it reads, nothing kept of the last, and,
-// from a reader, the subscriber that follows the cursor from token to
-// token.
+// reset begins the parse this source is of (it is part of the parse's
+// state, yamlParse): the lexer it reads and, from a reader, the subscriber
+// that follows the cursor from token to token.
 func (y *yamlSource) reset(lex *tabnas.Lex) {
 	y.lex = lex
 	y.base = 0
